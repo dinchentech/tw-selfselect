@@ -2,6 +2,122 @@
 
 本檔以倒序記錄實質推進（最新在最上面，緊接這行之下）。每則保持精簡——只寫摘要與指標，結論沉澱到 `cairn/<主題>.md`。
 
+## 2026-12-03（盤中）· 撤單實測成功：「可用」但 v1.1.57／58 取錯欄位，等於沒接上（v1.1.59）
+
+- 使用者盤中跑 `probe_cancel.py --apply`（10:27:48），`place_order` 回報 keys 直接暴露真相：
+  `{ord_date, ord_time, ord_type, ord_no, ret_code, ret_msg, work_date, sent_qty, sent_price}`
+  ⇒ 欄位叫 **`ord_no`**（不是 `order_no`）、而且**沒有 `ap_code`／`stock_no`**。
+  所以 v1.1.57／58 的 `cancel_remaining()` **永遠回 `no_order_id`**——功能根本沒生效。
+- 我拿 10:27 那筆還活著的 1 股買單（`ord_no=Z0040`）手動驗：先 `get_order_results()` 取到正規那一列
+  （含 `work_date`／`ap_code`／`stock_no`／`org_qty_share`／`celable`），再 `cancel_order(那一列)`：
+  `{"ret_code":"000000"}` → 事後 `celable` 1→2、`cel_qty_share` 0→1（`mat_qty_share` 仍 0）
+  ⇒ **玉山模擬環境支援撤單**。
+- 修法（v1.1.59）：新增 `order_results()`／`_find_order_row()`，改成「查明細那一列再撤」；
+  `ord_no` 精確比對、沒有 `ord_no` 時只在「同代號可取消委託剛好一張」才動（避免撤錯單）；
+  成功要驗 `ret_code=="000000"` **且**事後 `celable!="1"`，否則 `ok=False`（不重送）。
+  測試 26 支（改用真實 payload 形狀、＋5 支查找／歧義／業務錯誤／事後仍可取消）。
+- 附帶發現：**模擬撮合不看價格**——掛低於市價 5% 的 1 股買單照樣成交（`Z0044` @93.81、手續費 1、交割 −94）
+  ⇒ 探針若在撤單前成交，屬環境行為；券商實際 0050 比停泊帳本多 1 股（診斷成本）。
+  已在 10:47 依使用者指示**記入停泊帳本**：`park_position.json` 779→780 股、成本 +93.81（均價 96.6963），
+  `park_trades.jsonl` 留一筆 **REPAIR**（刻意不用 BUY：`traded_on()` 只看 BUY／SELL，
+  免得今天 13:45 的停泊對帳被自己搞成 `broker_mismatch` 誤告警）；`check_position` 驗證帳本＝稽核重播＝780（ok）。
+- 模擬帳在券商 App 看不到（只顯示真錢）⇒ 核對一律用 `get_order_results()`／`get_transactions_by_date()`／
+  `query_inventories()`。**v1.1.59（`f80d30b1`）待部署**。
+
+## 2026-12-02（深夜）· 「取消」實打驗證：玉山核心有這條路，但抓到 panic 被誤判成功（v1.1.58）
+
+- 使用者問「玉山模擬環境支不支援 cancel_order？API 有這個指令？」⇒ 分兩件事查：
+  ① **API 有沒有**：容器內 `esun_trade 2.2.0` 的 `SDK` 類別確有 `cancel_order`／`modify_price`，
+  編譯核心 `_trade_core.abi3.so`（6.5MB）含 `modify_volume` 符號 ⇒ 有，不是猜的介面。
+  ② **伺服器收不收**：用**編造的 `order_no`** 實打（`probe_cancel.py --fake-cancel`，不建立任何委託、盤後可跑）。
+- 結果：核心在 `order_model.rs:126` panic（`KeyError('work_date')`）⇒ **請求確實走到玉山核心**（端點存在），
+  缺的是 `place_order` 回報裡的完整欄位；真正的端到端驗收要盤中掛 1 股再撤（`--apply`）。
+- **順手抓到 v1.1.57 的致命誤判**：`pyo3_runtime.PanicException` **不是 `Exception` 的子類** ⇒ 舊碼的
+  `except Exception` 接不到 ⇒ 執行緒死、`raw` 留空，卻回報 `ok=True` ⇒ `settle_unfilled_sell()` 接著**重送**
+  ⇒ 真錢＝該撤的沒撤、又送一張（賣超）。修法（v1.1.58）：改接 `BaseException` ＋**回應為 `None` 不算成功**；
+  測試 +2 支（`PanicException` 替身、空回應）。容器內以暫存模組實測，修正後回 `ok=False`（正確判為未確認）。
+- 時間序巧合：使用者 23:41 部署 v1.1.57（banner `4c5c88e8` 逐位一致），探針是在**部署後**的容器上跑，
+  所以 v1.1.57 是「已上線但帶缺陷」的版本 ⇒ **v1.1.58（`38033cd2`）待再部署一次**。
+- 教訓（已寫進 `cairn/live-order-safety.md`）：**「沒有拋出例外」不等於成功**；成功之後會做不可逆動作
+  （重送／加減帳）的判斷必須驗回應內容，不能只看有沒有例外。
+
+## 2026-12-03（盤後）· 賣單未成交餘量取消＋確認取消後可成交價重送一次（v1.1.57）
+
+- 使用者裁定（追問「既然不可能成交，何不取消？」）：成交不足 ⇒ **取消未成交餘量**；券商確認取消後
+  才用「現價−0.3%」**重送 1 次**；範圍＝**所有賣出**（策略賣出／硬停損／孤兒清倉／停泊 0050 釋出）。
+- SDK 事實（讀 `esun_trade` whl 原始碼確認）：`cancel_order(order_result)` **不帶參數＝取消全部餘量**；
+  帶 `cel_qty`／`cel_qty_share` 的語意是「改完之後**保留**多少」，且零股在 `recover_order_result()` 會 ×1000
+  ⇒ 本專案一律走不帶參數形式，避開單位陷阱。
+- 實作：`data/esun_provider.place_order(..., price=…)`（預設行為不變）＋`cancel_remaining()`（缺 `order_no` 或
+  SDK 失敗一律 `ok=False`，不猜不重送；獨立逾時 10 秒）；`core/live_utils.settle_unfilled_sell()`＝
+  取消 → 確認成交（成交回報優先、庫存 `qty_sm` 備援，兩者都是「當日累計」⇒ 取 `max()` 不相加）→
+  **重算剩餘股數** → 重送一次；三條賣出全部接線；待對帳只登記「重送那段仍查不到」的量。
+- 第一版漏了「取消後重算剩餘」⇒ 會把已成交的股數再賣一次，是 `test_cancel_then_resend_fills_rest` 抓到的。
+- 旋鈕：`SELL_CANCEL_UNFILLED`／`SELL_RESEND_SLIP_PCT`／`SELL_RESEND_MAX`（程式硬上限 1）／`CANCEL_TIMEOUT_SEC`，
+  全部有安全預設；`SELL_CANCEL_UNFILLED=0` 即回到 v1.1.56 行為。
+- 測試：新檔 `test/test_exit_cancel_resend.py` 21 支（含原始碼守門「重送必須排在確認取消之後」、
+  `place_order(price=…)` 與 provider 取消全部）；全套 **1,236 支綠**、`scripts/preflight_deploy.sh` 通過。
+  **尚未部署**（等使用者手動 `deploy_source.sh`）。
+- 待驗（外部 SDK 行為只能實跑確認）：市場時段 `docker exec tw_selfselect_bot python scripts/probe_cancel.py --apply`
+  （預設 dry-run、只在模擬環境、只掛 1 股零股買單後立刻取消），確認 `place_order` 回報含 `order_no` 且取消可用。
+  若模擬環境不支援 ⇒ 自動退回舊行為（取消未確認就不重送、走待對帳），不影響交易。
+- 知識：`cairn/live-order-safety.md` 新增「缺陷十（未成交餘量留在市場上）」；`使用手冊` §5-2、README 備註 11、
+  `.env.example.txt` 同步旋鈕說明。
+
+## 2026-12-02（盤後）· 2603 零股賣單只成 1 股 ⇒ 收盤對帳把缺口補了兩次（修資料＋v1.1.56）
+
+- 事故鏈（VM log）：13:25 送 772 股**零股**賣單、券商實成 **1 股**（`transactions.qty=1`／`qty_sm=1`／`make=263`）
+  ⇒ 13:2x 當日即時對帳把 771 股加回（holdings 771，正確）⇒ 13:45 `broker_sync.run_daily()` 拿同一筆缺口**再加一次**
+  ⇒ **1,542 股幻影**（真值 771）；且它只寫 `holdings.json`、沒同步記憶體 ⇒ `🚨 mem=771 disk=1542`，
+  22:01 重啟後由磁碟版（錯的）勝出。真錢上的對應風險：隔天若再出賣訊會依 1,542 股送單、可實現損益與現金高估約 20 萬。
+- **修資料（當天 22:10，使用者同意）**：`scripts/broker_shortfall_repair.py --snapshot logs/broker_snapshot_2026-12-02.json`
+  先 dry-run 再 `--apply` ⇒ CSV SELL 772→1、holdings 1,542→771、分帳本 771（`.bak_shortfall_*` 備份＋稽核 jsonl），修後複驗無落差。
+- **修程式（v1.1.56，帳務、交易行為不變）**：`run_daily()` 改成「券商實成量 → 改 `performance.csv` 那一列 →
+  從 CSV 跑 FIFO 重算 holdings 與分帳本（原子寫入、CSV 先備份）」，不再對現有 holdings 加減 delta ⇒ **冪等**，
+  同一天重跑不會重複補；CSV 沒有該代號買進列時（歷史人工建倉）才退回舊 delta 語意。主程式把 `changed` 套回記憶體、
+  重載分帳本；只有 CSV 被校正、持股未變時也發一則 TG（不再靜默）。
+  測試 `test/test_broker_sync.py` 29 支（+6，含「12/02 情境不得重複補帳且冪等」、買進少成交預設不動、CSV 備份、
+  記憶體同步守門）；**全套 1215 passed**、preflight 通過。**尚未部署**（等使用者手動 `deploy_source.sh`）。
+- 觀察（待決策，未動程式）：那筆零股賣單掛 `264.50`、而 13:45 快照 `price_mkt=256.00` ⇒ 限價在當時市價上方，
+  本來就幾乎不可能成交（只撮 1 股）。「成交未確認」在本系統是**常態**、`pending` 攔得住；要不要改零股出場掛價
+  （市價／貼近成交價／分批）屬**交易行為變更**，等使用者裁定。
+- 知識：`cairn/total-assets-reconciliation.md` 新增事故節（時間軸＋兩條根因）與教訓「修帳必須冪等」。
+
+## 2026-12-01（盤後）· 12/01 健檢＋自動選股通知的 Telegram 400（v1.1.55）
+
+- 使用者貼 VM 12/01 log 要求健檢 ⇒ **交易層無異常**：版號／指紋 `6e3d3f8b` 與本機 `build_info()` 逐位一致（無未部署的程式改動）；
+  5 檔×20%＝100%（11/27 名單）；09:00 兩次報價逾時（2603 缺價 5s、2207 1s）是已知首圈現象（v1.1.16／1.41／1.42）；
+  即時指數 41,607 > MA200 38,201 ⇒ 停泊閘門走即時值、沒退回昨收（v1.1.51）；`停泊額度 42,477 受限於現金 81` 是刻意封頂
+  （5×20%＋停泊 75k 已滿倉）；停泊 779 股＝零股（`core/lots.py`：≤999 走盤中零股），779×96.70＋935＝76,264 算術自洽；
+  `broker_unverified`（帳本 779 ≠ 券商 0）是模擬環境庫存 API 只回當日未交割的老限制，且帳本 vs 稽核檔重播一致
+  （否則會升級成 `ledger_mismatch` 並發 TG）⇒ 我們自己的帳沒壞。
+- **真問題**：`⚠️ Telegram Markdown 被拒（400）` 出在「自動選股完成」通知（每月 D1/D2 都會中，純格式、不影響交易）。
+  探測法（可複用，**不會真的送出訊息**）：`sendMessage` 帶 `chat_id=0`＋`parse_mode=Markdown`，看 `description`：
+  `chat not found`＝解析通過、`can't parse entities`＝這則文字自己會 400。
+  結論：`**粗體**`、`['2207']`、`` `.env` ``、`13:25–13:30` **都不會** 400（更正 v1.1.39 對 `**` 的推論）；
+  **只有落單的 `_` 與落單的 `[` 會**（`abc]` 反而沒事）。
+- 根因：`core/selfselect_scheduler._notify_text()` 把選股腳本 summary 原文塞進訊息（結尾就是 `keep_wait 0.0%`），
+  而 `md_ok()` 只數整串奇偶 ⇒ 正文 1 個 `_` 被 code span 內 3 個（`` `VM_pick` ``／`` `VM_sync_env` ``）湊成偶數 ⇒ 放行 ⇒ 400。
+- 修正（v1.1.55，**純通知、交易行為完全不變**）：① `_notify_text()` 動態 body／picks／失敗原因一律 `escape_md()`、`**`→`*`；
+  ② `md_ok()` 先剔 code span 再數 `*`／`_`／`` ` `` 奇偶，中括號改用掃描（`[`＝`]` 數量相等不是門檻）。
+  測試：`test_telegram_markdown_escape.py` 21 支（+5）、`test_selfselect_scheduler.py` 成功案例加 `md_ok` 斷言；
+  **全套 1209 passed**、`scripts/preflight_deploy.sh` 通過。
+- **已部署（同日 23:06:52，使用者手動 `deploy_source.sh`）**：banner `v1.1.55｜build 2026-12-01 22:58:09｜指紋 074655ce`
+  與本機 `build_info()` **逐位一致**；5 檔名單與 `.env` 全部保留（部署不同步 `.env`），三則啟動通知都沒有「降級純文字」。
+- **已在 VM 容器內提前驗收（23:2x，唯讀、不送訊息）**：`docker exec -i … python -` 跑 `_notify_text()` → `md_ok()` 兩版都 True；
+  再用容器內的**真 token** 打 `sendMessage`（`chat_id=0`）對照 Telegram 解析器：
+  **修正後＝解析通過**（只回 `chat not found`）、**修正前＝`can't parse entities … byte offset 503`**
+  ⇒ 與 12/01 那則 400 的成因完全吻合，修正有效。下次真的發送是 2027-01 的 D1。
+  （ssh 前置：本機 `gcloud compute ssh` 因 `/etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf` 的 symlink 擁有者是
+  `nobody` 而 abort ⇒ 加 `--ssh-flag=-F --ssh-flag=/dev/null` 忽略系統設定即可；`CLOUDSDK_CONFIG` 指到工作區內
+  才不會寫 `~/.config/gcloud`，用完即刪，別把 credentials 留在工作區。）
+  ⚠️ `core/version.py` 檔頭的「線上部署狀態」還寫著「v1.1.55 尚未部署」：**刻意沒改**，因為那段在 `BUILD_PATHS` 內，
+  改一個字就換指紋、會讓「VM 上一眼確認」失效 ⇒ 留到下一次程式改動一起更新（或改成不寫版本號的指路句）。
+- 知識更正：`cairn/telegram-notifications.md` 的「`**` 會壞」與「`[`＝`]` 數量相等」兩條改成實測表，並寫上探測方法與兩條新不變式。
+- 待確認（同日結案）：22:39:55 那次容器重啟＝**使用者手動**（已確認，非 watchdog、非部署）；
+  repo 內 `.env.vm`（11/27 13:32，仍是舊 4 檔×25%）已過期且無任何程式讀取 ⇒ 依使用者指示**加註「已失效」**
+  （檔頭與 PC_ 區段各一段），不刪檔。
+
 ## 2026-11-27（收盤後）· 換股落地：新名單 5 檔（2618/2412/2207/2603/5876）
 
 - 13:32 排程跑「補價＋選股」（`TMP/pick_1332_20261127.sh`）：補價成功，基準日 **2026-11-27**

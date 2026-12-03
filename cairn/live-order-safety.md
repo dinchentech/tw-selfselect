@@ -1,11 +1,11 @@
 ---
 type: project_topic
 status: active
-summary: "實盤下單的致命模式：重複下單（成交查不到當成 0）、收盤後送單、記帳股數用計畫值而非券商實際送單；含已落地的不變式、事故時間軸與 VM 對帳清單"
+summary: "實盤下單的致命模式：重複下單（成交查不到當成 0）、收盤後送單、記帳股數用計畫值而非券商實際送單、未成交餘量留在市場上；含已落地的不變式、事故時間軸與 VM 對帳清單"
 tags: [實盤, 下單, 停泊, 事故, 對帳]
 contains: [lesson, procedure, open_question]
 created: "2026-11-04"
-updated: "2026-11-06"
+updated: "2026-12-03"
 related: [total-assets-reconciliation.md, deploy-pipeline.md, environment-scope.md]
 authoring_mode: ai_generated
 ---
@@ -487,3 +487,83 @@ qty' ＝ fit_buy_qty(qty, px, 可用現金)      # 共用整股對齊，超過�
   沒出現 ⇒ 主迴圈沒在跑（看 `🐕 watchdog`）或檔案真的脫鉤了（比對 `ls -li /app/.env` 的 inode）。
 - 觸發後的驗收行（13:25–13:30）：`🛑 <代號> 觸發硬停損 −40%：現價 … ≤ 均價 … ⇒ 全數出場 N 股`
   ＋ 一般 `🔔 交易通知 … 動作: 賣出`。
+
+## 缺陷十：未成交餘量留在市場上（2026-12-02 事故，2026-12-03 修，v1.1.57）
+
+**事故**（VM log）：2603 於 13:25 送 **772 股盤中零股賣單**，限價 `264.50`（＝當時成交價）。
+之後價格走低，13:45 快照顯示該股 `price_mkt = 256.00` ⇒ **那張限價單整天只撮到 1 股、其餘留在市場上**。
+帳本當天已由 `_reconcile_stock_pending()` 把沒賣掉的 771 股加回 ⇒ 若那張活單之後成交，
+**帳本與券商再次分岔**，而且只能靠事後補帳發現（12/02 的「雙重補帳」也同源）。
+
+### 根因
+
+1. 送單價＝`get_current_price()`（最後成交價）。賣單掛在「剛剛的價格」上，只要價格一走低就變成
+   「掛在市價上方」的 ROD 限價單 —— **不是券商故障，是掛價與市場的關係**。
+2. 成交不足時，程式只處理「帳本怎麼記」，**沒有人去撤單**。`resolve_fill()` 回 `None` 或部分成交後，
+   這張單仍然活著；零股盤薄時「成交未確認」其實是常態。
+
+### 修法（v1.1.57）
+
+| 步驟 | 行為 |
+|---|---|
+| 1 | 成交不足（查不到／部分成交）⇒ `broker.cancel_remaining()` **取消未成交餘量** |
+| 2 | **券商回報取消成功** ⇒ 重新確認成交量（成交回報 → 庫存 `qty_sm`）並**重算剩餘股數** |
+| 3 | 仍在允許下單窗口內、且成交量已確認 ⇒ 用 `現價 ×(1−SELL_RESEND_SLIP_PCT)` 重送**一次** |
+| 4 | 取消未確認／成交量仍查不到 ⇒ **不重送**，走既有 `stock_pending` 待對帳 |
+
+適用：策略賣出（含硬停損）、停泊 0050 釋出、孤兒清倉 —— 三條賣出全部走 `settle_unfilled_sell()`。
+
+### SDK 陷阱（讀 `esun_trade/sdk.py` 原始碼確認，別憑直覺）
+
+- `cancel_order(order_result)` **不帶參數 = 取消全部剩下的量**（內部 `modify_volume(order_result, 0)`）。
+- 帶 `cel_qty`／`cel_qty_share` 的語意是「改完之後**保留**多少」，而且零股（`ap_code` 5／3／4）在
+  `recover_order_result()` 裡會被 **× `get_volume_per_unit()`（1000）** 再換算
+  ⇒ 想「取消 772 股」若照直覺傳 `cel_qty_share=772`，很可能變成**保留 772 股**（＝什麼都沒取消）。
+  **本專案只用不帶參數的形式**，避開單位陷阱。
+- 取消需要 `order_ret` 內有可辨識該委託的欄位（`order_no` 等）。**拿不到就回 `ok=False`、不猜、不重送**。
+- 逾時（`place_order` 回 `unknown=True`，沒有 `order_no`）的委託**無法取消** ⇒ 仍靠 `unknown_orders` 追蹤，
+  這是已知限制。
+
+### 驗證方式
+
+- 單元測試：`test/test_exit_cancel_resend.py`（21 支，含「重送必須排在確認取消之後」的原始碼守門）。
+- **實機探針**（外部 SDK 行為只能實跑確認）：`scripts/probe_cancel.py`，預設 dry-run、
+  只在模擬環境、只在 09:00–13:30 動作、只掛 1 股零股買單後立刻取消；
+  要真跑：`docker exec tw_selfselect_bot python scripts/probe_cancel.py --apply`。
+  它會回答兩件事：`place_order` 回報是否含 `order_no`／`ap_code`、模擬環境支不支援 `cancel_order`。
+- 上線後驗收：賣出訊號的 log 應出現 `🧾 <sym> 未成交餘量已取消（券商確認…）`
+  或 `↻ <sym> 已取消餘量 ⇒ 用 <價> 重送 1 次`；收盤對帳不該再需要補帳。
+
+### 後續（2026-12-02 深夜）：panic 被誤判成「取消成功」（v1.1.58）
+
+v1.1.57 上線後，用**編造的 `order_no`** 實打一次取消（`scripts/probe_cancel.py --fake-cancel`）得到兩個結論：
+
+1. **取消請求真的會走到玉山核心**（不是空殼）：缺 `work_date` 等欄位時核心在
+   `order_model.rs:126` panic（`KeyError('work_date')`）⇒ 端點存在，缺的是「`place_order` 回報裡的完整欄位」。
+2. **發現自身缺陷**：`pyo3_runtime.PanicException` **不是 `Exception` 的子類**，舊碼的 `except Exception`
+   接不到 ⇒ 執行緒死掉、`raw` 留空，`cancel_remaining()` 卻回 `ok=True` ⇒ `settle_unfilled_sell()`
+   接著**重送** ⇒ 真錢上就是「該撤的沒撤、又送一張」＝賣超。
+   修法（v1.1.58）：worker 改接 `BaseException`，且**回應為 `None` 不算成功**；測試＋2 支釘住。
+
+教訓：**「沒有拋出例外」不等於「成功」**，尤其面對 pyo3／Rust 擴充——它們的錯誤型別可能不繼承
+`Exception`。凡是「成功之後會做不可逆動作（重送、加減帳）」的判斷，都要驗**回應內容**，不能只看有沒有例外。
+
+### 2026-12-03 10:27–10:32 實測（模擬帳）：撤單可用，但有三個欄位／形狀陷阱
+
+| 事實 | 證據 |
+|---|---|
+| `place_order()` 回報**沒有** `ap_code`／`stock_no` | `{ord_date, ord_time, ord_type, ord_no, ret_code, ret_msg, work_date, sent_qty, sent_price}` |
+| 識別碼欄位叫 **`ord_no`**（不是 `order_no`） | `ord_no: "Z0040"`；v1.1.57／58 找 `order_no` ⇒ 永遠 `no_order_id`，撤單等於沒接上 |
+| `cancel_order()` 要的是**委託明細那一列** | `get_order_results()` 的列：`{ord_no, work_date, stock_no, ap_code, org_qty(張), org_qty_share(股), mat_qty_share, cel_qty_share, celable, …}`；直接丟 `place_order` 的回報 ⇒ 核心在 `order_model.rs:126` panic |
+| 撤單真的會成功 | `cancel_order(那一列)` → `{"ret_code":"000000"}`；事後 `celable` 由 `"1"`→`"2"`、`cel_qty_share` 由 0→1（撤 1 股、`mat_qty_share` 仍 0＝沒成交） |
+| 模擬撮合**不看價格** | 掛低於市價 5% 的 1 股買單照樣成交（`Z0044`：@93.81、手續費 1、交割 −94）⇒ 探針可能「還沒撤就成交」，那是環境行為不是程式錯 |
+
+因此 v1.1.59 的 `cancel_remaining()` 流程固定為：
+`place_order` → 取 `ord_no` → `get_order_results()` 找到那一列（只找 `celable=="1"`；沒有 `ord_no` 時只在「同代號可取消委託剛好一張」才動）→ `cancel_order(那一列)`（不帶參數＝取消全部）→
+**驗回應**（`ret_code=="000000"` 且事後 `celable!="1"`）→ 才回 `ok=True`。
+
+⚠️ 模擬帳**在券商 App 看不到**（App 只顯示真錢帳戶），所以核對一律用 API：
+`get_order_results()`（委託）、`get_transactions_by_date()`（成交）、`query_inventories()`（只有當日未交割）。
+
+⚠️ 探針本身會留下 1 股買單（若在撤單前成交）：2026-12-03 那次成交 `Z0044`（0050 1 股 @93.81＋手續費 1）
+⇒ 券商實際部位比 `park_position.json` 多 1 股，屬「診斷成本」，記錄於 `cairn/LOG.md`。
