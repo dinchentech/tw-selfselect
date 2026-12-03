@@ -103,7 +103,10 @@ class TestTraderWiring(unittest.TestCase):
         src = (_ROOT / "selfselect_trader.py").read_text(encoding="utf-8")
         self.assertIn("stock_pending as _sp", src)
         self.assertIn("_sp.record(", src)
-        self.assertIn("(action == 'SELL') and (_filled is None)", src)
+        # 2026-12-03（v1.1.57）：未成交餘量取消後，只登記「重送那一段」未確認的量；
+        # 真的取不到取消資訊（`_sell_settle is None`）才退回「成交查不到就記送單股數」。
+        self.assertIn("_sell_settle.get('pending_shares')", src)
+        self.assertIn("elif _filled is None:", src)
 
     def test_fit_cash_deducts_stock_pending(self):
         seg = self._fn("fit_cash")

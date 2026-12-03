@@ -145,43 +145,121 @@ class _FakeBroker:
 
 class TestRunDaily(unittest.TestCase):
 
-    def _env(self, d, holdings):
+    def _env(self, d, holdings, rows=None):
         perf = Path(d) / "performance.csv"
         perf.write_text(
             "timestamp,symbol,signal,price,quantity,action,exclude_daily,cost\n"
-            "2026-11-05T13:27:45.279429,2615,-1,114.0,2000,SELL,0,1009.0\n", encoding="utf-8")
+            + (rows if rows is not None else
+               "2026-11-05T13:27:45.279429,2615,-1,114.0,2000,SELL,0,1009.0\n"),
+            encoding="utf-8")
         hold = Path(d) / "holdings.json"
         hold.write_text(json.dumps(holdings), encoding="utf-8")
-        return perf, hold, Path(d) / "audit.jsonl"
+        alloc = Path(d) / "stock_allocation.json"
+        alloc.write_text(json.dumps({}), encoding="utf-8")
+        return perf, hold, Path(d) / "audit.jsonl", alloc
 
     def test_partial_sell_is_written_back(self):
         with tempfile.TemporaryDirectory() as d:
-            perf, hold, audit = self._env(d, {"2615": 0, "2603": 909})
+            perf, hold, audit, alloc = self._env(d, {"2615": 0, "2603": 909})
             rep = run_daily(_FakeBroker([_tx("2615", "S", 1000)]), "2026-11-05",
-                            perf_path=perf, holdings_path=hold, audit_path=audit)
+                            perf_path=perf, holdings_path=hold, audit_path=audit,
+                            alloc_path=alloc)
             self.assertTrue(rep["ok"])
             self.assertEqual(rep["changed"]["2615"], (0, 1000))
             saved = json.loads(hold.read_text(encoding="utf-8"))
             self.assertEqual(saved["2615"], 1000)
             self.assertEqual(saved["2603"], 909, "未調整的檔位必須原樣保留")
             self.assertTrue(audit.exists(), "必須留稽核紀錄")
+            # v1.1.56：CSV 也必須改成券商實成量（成交權威），否則三本帳永遠各說各話
+            self.assertIn(",1000,SELL,", perf.read_text(encoding="utf-8"))
+            self.assertTrue(list(Path(d).glob("performance.csv.bak_booksync_*")), "改 CSV 前要先備份")
+
+    def test_double_repair_is_not_applied_twice(self):
+        """2026-12-02 事故：當天即時對帳已把 771 股加回，收盤對帳不許再加一次。
+
+        CSV：11/30 買 772、12/02 賣 772（零股單只成交 1 股）；holdings 已被當日對帳修成 771。
+        舊版會再 +771 ⇒ 1,542 股幻影；新版以 CSV FIFO 重算 ⇒ 停在 771。
+        """
+        with tempfile.TemporaryDirectory() as d:
+            rows = ("2026-11-30T13:26:41.505216,2603,1,258.5,772,BUY,0,284.0\n"
+                    "2026-12-02T13:25:42.468488,2603,-1,264.5,772,SELL,0,904.0\n")
+            perf, hold, audit, alloc = self._env(d, {"2603": 771}, rows=rows)
+            rep = run_daily(_FakeBroker([_tx("2603", "S", 1)]), "2026-12-02",
+                            perf_path=perf, holdings_path=hold, audit_path=audit,
+                            alloc_path=alloc)
+            self.assertTrue(rep["ok"])
+            saved = json.loads(hold.read_text(encoding="utf-8"))
+            self.assertEqual(saved["2603"], 771, "不得重複補帳（幻影 1,542 股的來源）")
+            self.assertIn(",1,SELL,", perf.read_text(encoding="utf-8"), "CPU 賣出股數要改成券商實成量")
+            self.assertEqual(json.loads(alloc.read_text(encoding="utf-8"))["2603"]["total_buy_shares"], 771)
+            # 再跑一次必須完全無動作（冪等）
+            rep2 = run_daily(_FakeBroker([_tx("2603", "S", 1)]), "2026-12-02",
+                             perf_path=perf, holdings_path=hold, audit_path=audit,
+                             alloc_path=alloc)
+            self.assertEqual(rep2["changed"], {})
+            self.assertEqual(json.loads(hold.read_text(encoding="utf-8"))["2603"], 771)
+
+    def test_repair_not_run_still_lands_on_fifo(self):
+        """當日即時對帳沒跑（holdings 還是 0）時，收盤對帳要自己修成 FIFO 的 771。"""
+        with tempfile.TemporaryDirectory() as d:
+            rows = ("2026-11-30T13:26:41.505216,2603,1,258.5,772,BUY,0,284.0\n"
+                    "2026-12-02T13:25:42.468488,2603,-1,264.5,772,SELL,0,904.0\n")
+            perf, hold, audit, alloc = self._env(d, {"2603": 0}, rows=rows)
+            run_daily(_FakeBroker([_tx("2603", "S", 1)]), "2026-12-02",
+                      perf_path=perf, holdings_path=hold, audit_path=audit, alloc_path=alloc)
+            self.assertEqual(json.loads(hold.read_text(encoding="utf-8"))["2603"], 771)
+
+    def test_buy_shortfall_only_alerts_by_default(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = "2026-12-02T13:25:00.000000,2603,1,258.5,2000,BUY,0,500.0\n"
+            perf, hold, audit, alloc = self._env(d, {"2603": 2000}, rows=rows)
+            rep = run_daily(_FakeBroker([_tx("2603", "B", 1000)]), "2026-12-02",
+                            perf_path=perf, holdings_path=hold, audit_path=audit,
+                            alloc_path=alloc)
+            self.assertEqual(rep["changed"], {})
+            self.assertEqual(json.loads(hold.read_text(encoding="utf-8"))["2603"], 2000)
+            self.assertIn(",2000,BUY,", perf.read_text(encoding="utf-8"), "預設不得改 CSV")
+            self.assertTrue([p for p in rep["plan"] if p["action"] == "trim_holding" and not p["apply"]])
+
+    def test_buy_shortfall_trims_when_enabled(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = "2026-12-02T13:25:00.000000,2603,1,258.5,2000,BUY,0,500.0\n"
+            perf, hold, audit, alloc = self._env(d, {"2603": 2000}, rows=rows)
+            run_daily(_FakeBroker([_tx("2603", "B", 1000)]), "2026-12-02",
+                      perf_path=perf, holdings_path=hold, audit_path=audit,
+                      alloc_path=alloc, apply_trim=True)
+            self.assertEqual(json.loads(hold.read_text(encoding="utf-8"))["2603"], 1000)
+            self.assertIn(",1000,BUY,", perf.read_text(encoding="utf-8"))
+
+    def test_unknown_symbol_untouched(self):
+        with tempfile.TemporaryDirectory() as d:
+            perf, hold, audit, alloc = self._env(d, {"2615": 0, "2603": 909})
+            rep = run_daily(_FakeBroker([]), "2026-11-05", perf_path=perf,
+                            holdings_path=hold, audit_path=audit, alloc_path=alloc)
+            self.assertEqual(rep["changed"], {})
+            self.assertEqual(json.loads(hold.read_text(encoding="utf-8"))["2603"], 909)
+            self.assertIn(",2000,SELL,", perf.read_text(encoding="utf-8"))
 
     def test_full_fill_changes_nothing(self):
         with tempfile.TemporaryDirectory() as d:
-            perf, hold, audit = self._env(d, {"2615": 0})
+            perf, hold, audit, alloc = self._env(d, {"2615": 0})
             rep = run_daily(_FakeBroker([_tx("2615", "S", 2000)]), "2026-11-05",
-                            perf_path=perf, holdings_path=hold, audit_path=audit)
+                            perf_path=perf, holdings_path=hold, audit_path=audit,
+                            alloc_path=alloc)
             self.assertEqual(rep["changed"], {})
             self.assertEqual(json.loads(hold.read_text(encoding="utf-8"))["2615"], 0)
+            self.assertEqual(rep["csv_rewrites"], [])
 
     def test_broker_error_does_not_touch_books(self):
         with tempfile.TemporaryDirectory() as d:
-            perf, hold, audit = self._env(d, {"2615": 0})
+            perf, hold, audit, alloc = self._env(d, {"2615": 0})
             rep = run_daily(_FakeBroker(RuntimeError("api down")), "2026-11-05",
-                            perf_path=perf, holdings_path=hold, audit_path=audit)
+                            perf_path=perf, holdings_path=hold, audit_path=audit,
+                            alloc_path=alloc)
             self.assertFalse(rep["ok"])
             self.assertIn("broker", rep["errors"])
             self.assertEqual(json.loads(hold.read_text(encoding="utf-8"))["2615"], 0)
+            self.assertIn(",2000,SELL,", perf.read_text(encoding="utf-8"))
 
     def test_no_trades_today_is_noop(self):
         with tempfile.TemporaryDirectory() as d:
@@ -190,7 +268,7 @@ class TestRunDaily(unittest.TestCase):
             hold = Path(d) / "holdings.json"
             hold.write_text("{}", encoding="utf-8")
             rep = run_daily(_FakeBroker([]), "2026-11-05", perf_path=perf, holdings_path=hold,
-                            audit_path=Path(d) / "a.jsonl")
+                            audit_path=Path(d) / "a.jsonl", alloc_path=Path(d) / "alloc.json")
             self.assertTrue(rep["ok"])
             self.assertIn("沒有成交", rep["summary"])
 
@@ -203,6 +281,12 @@ class TestTraderIntegration(unittest.TestCase):
         self.assertIn("_booksync_tried", src)
         self.assertLess(src.index("from core.broker_sync import run_daily"),
                         src.index("_bs_run(broker"), "匯入要在呼叫之前")
+
+    def test_trader_syncs_memory_after_booksync(self):
+        """2026-12-02（v1.1.56）：對帳寫了磁碟就必須套回記憶體，否則 memory/disk 漂移。"""
+        src = (_ROOT / "selfselect_trader.py").read_text(encoding="utf-8")
+        self.assertIn("holdings[_k] = int(_v[1])", src)
+        self.assertIn("stock_alloc = load_stock_allocation()", src)
 
     def test_booksync_never_places_orders(self):
         src = (_ROOT / "core" / "broker_sync.py").read_text(encoding="utf-8")

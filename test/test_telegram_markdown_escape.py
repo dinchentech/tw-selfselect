@@ -78,6 +78,33 @@ class TestMdOk(unittest.TestCase):
     def test_escaped_neutralizes(self):
         self.assertTrue(tg.md_ok(tg.escape_md("keep_wait 和 ma_cross")))
 
+    def test_code_span_underscores_ignored(self):
+        """2026-12-01（v1.1.55）：反引號內的字元是字面，不參與配對（Telegram 實測不會 400）。"""
+        self.assertTrue(tg.md_ok("`keep_wait` 加碼"))
+        self.assertTrue(tg.md_ok("（本機 `VM_pick` → `VM_sync_env`）"))
+
+    def test_code_span_cannot_mask_stray_marker(self):
+        """舊版的洞：正文落單 1 個 `_`＋code span 內 3 個 ⇒ 合計偶數 ⇒ 放行 ⇒ Telegram 400。"""
+        msg = "腿額度 100.0%（keep_wait 0.0%）\n（本機 `VM_pick` → `VM_sync_env`）"
+        self.assertEqual(msg.count("_"), 4, "測試前提：整串合計是偶數（舊版會放行）")
+        self.assertFalse(tg.md_ok(msg))
+
+    def test_auto_pick_notification_is_valid_markdown(self):
+        """真實形狀：選股腳本的 summary 帶 `keep_wait` ⇒ 通知必須通過 md_ok（2026-12-01 VM 400 的迴歸）。"""
+        from core.selfselect_scheduler import _notify_text
+        res = {"ok": True, "picks": ["2207", "2412"],
+               "summary": "新增 0 檔 ｜保留已持倉 5 檔 ['2207', '2412']｜汰換 0 檔 []"
+                          "｜腿額度 100.0%（keep_wait 0.0%、合計 100.0%）"}
+        text = _notify_text(res, 1, "12月")
+        self.assertIn("自選股自動選股完成", text)
+        self.assertTrue(tg.md_ok("🤖 TW SelfSelect\n" + text), text)
+
+    def test_auto_pick_failure_notification_is_valid_markdown(self):
+        from core.selfselect_scheduler import _notify_text
+        res = {"ok": False, "returncode": 1, "stdout_tail": "❌ 拒絕寫入 .env：基準日落後（keep_wait 檢查）"}
+        text = _notify_text(res, 1, "12月")
+        self.assertTrue(tg.md_ok("🤖 TW SelfSelect\n" + text), text)
+
 
 class TestSenderGate(unittest.TestCase):
     """送出前就發現不成對 ⇒ 直接走純文字（不再靠 400 往返）。"""
@@ -223,8 +250,12 @@ class TestSourceGuards(unittest.TestCase):
         return (ROOT / rel).read_text(encoding="utf-8")
 
     def test_all_senders_import_escape_md(self):
+        # 2026-12-01（v1.1.55）加入 core/selfselect_scheduler.py：
+        #   它負責組「自動選股完成／未完成」的文案（body 是選股腳本輸出的原文），
+        #   漏了轉義就是每月 D1/D2 一則 400。
         for rel in ("selfselect_trader.py", "core/live_notifications.py",
-                    "core/live_capital.py", "data/esun_provider.py"):
+                    "core/live_capital.py", "data/esun_provider.py",
+                    "core/selfselect_scheduler.py"):
             self.assertIn("escape_md", self._read(rel), f"{rel} 沒用 escape_md")
 
     def test_startup_message_escapes_strategy(self):

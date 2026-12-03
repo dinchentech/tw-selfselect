@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from core import selfselect_scheduler as ss   # noqa: E402
+from utils.telegram import md_ok                # noqa: E402
 
 # 2026-10：10/1（四）＝D1、10/2（五）＝D2（10/9 國慶、10/10 補假）
 D1 = datetime(2026, 10, 1, 13, 40)
@@ -205,6 +206,7 @@ class TestRunIfDue(unittest.TestCase):
         self.assertEqual(len(notes), 1)
         self.assertIn("自選股自動選股完成", notes[0])
         self.assertIn("13:25", notes[0], "通知要提醒人工覆寫期限")
+        self.assertTrue(md_ok("🤖 TW SelfSelect\n" + notes[0]), notes[0])
         st = json.loads(Path(self.state).read_text(encoding="utf-8"))
         self.assertEqual(st["status"], "applied")
         self.assertEqual(st["month"], "2026-10")
