@@ -37,6 +37,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from utils.telegram import escape_md
+
 #: 狀態檔（一個月一筆；`status == "applied"` 才算完成）
 STATE_FILE = os.getenv("SELFSELECT_STATE_FILE", os.path.join("logs", "selfselect_auto.json"))
 
@@ -258,17 +260,25 @@ def run_pick(root=None, runner=None, timeout=900, env_path=".env", extra_args=()
 
 
 def _notify_text(res, day, month):
+    """組 TG 文案。**動態部分一律過 `escape_md()`**（2026-12-01，v1.1.55）。
+
+    為什麼：`res["summary"]` 來自選股腳本，內容結尾是 `（keep_wait 0.0%、合計 100.0%）`——
+    一個落單的底線 ⇒ legacy Markdown 回 400、整則降級純文字。實測（`chat_id=0` 觀察解析結果）：
+    `**粗體**`、`['2207']`、`` `.env` `` 都不會 400，**只有落單的 `_` 會**；
+    而舊 `md_ok()` 只數整串奇偶，被 code span 裡的底線湊成偶數而放行（見 `utils/telegram.py`）。
+    """
     if res.get("ok"):
         head = f"🤖 *自選股自動選股完成*（{month}／{day}）"
-        body = res.get("summary") or "（無變更）"
-        tail = (f"\n本月選出：{', '.join(res['picks'])}\n"
-                f"已寫入 `.env`（先備份）並會在 **下一個交易日 13:25–13:30** 自動買進。\n"
-                f"⚠️ 若對選股有意見：請在**下一個交易日 13:25 前**改 `.env`"
+        body = escape_md(res.get("summary") or "（無變更）")
+        picks = ", ".join(escape_md(p) for p in (res.get("picks") or []))
+        tail = (f"\n本月選出：{picks or '（無）'}\n"
+                f"已寫入 `.env`（先備份）並會在 *下一個交易日 13:25–13:30* 自動買進。\n"
+                f"⚠️ 若對選股有意見：請在*下一個交易日 13:25 前*改 `.env`"
                 f"（本機 `VM_pick` → `VM_sync_env`，或直接改 VM 的 `.env`）。")
         return head + "\n" + body + tail
     return (f"⚠️ *自選股自動選股未完成*（{month}／{day}）\n"
-            f"離開碼 {res.get('returncode')}｜{res.get('stdout_tail') or '（無輸出）'}\n"
-            f"`.env` **未被修改**（腳本在寫入前就中止）。請人工執行 `VM_pick` 檢查。")
+            f"離開碼 {escape_md(res.get('returncode'))}｜{escape_md(res.get('stdout_tail')) or '（無輸出）'}\n"
+            f"`.env` *未被修改*（腳本在寫入前就中止）。請人工執行 `VM_pick` 檢查。")
 
 
 def run_if_due(now=None, state_path=None, root=None, runner=None, notify=None,

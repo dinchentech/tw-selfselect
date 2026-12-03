@@ -305,6 +305,264 @@ def skip_if_overlap_held(symbol, holdings, notify_fn=None, label="策略"):
 
 
 
+# ── 賣出未成交餘量：取消 ＋（確認取消後）用可成交價重送一次（2026-12-03，v1.1.57）──────
+# 為什麼：2026-12-02 的 2603 送 772 股零股賣單只成交 1 股，其餘的限價單（掛在當時市價上方）
+#   **留在市場上**。帳本當天已把沒成交的 771 股加回，那張活單若之後成交，帳本與券商就再次分岔，
+#   而且只能靠事後補帳才發現（當天還因此被補了兩次）。⇒ 一律取消未成交餘量；只有在
+#   **券商回報取消成功**之後，才准用「現價 − 滑價」重送一次（取消未確認就重送＝真錢賣超違約）。
+_SELL_TICKS = ((10.0, 0.01), (50.0, 0.05), (100.0, 0.1), (500.0, 0.5), (1000.0, 1.0))
+
+
+def _truthy(v, default=False) -> bool:
+    if v is None or str(v).strip() == "":
+        return default
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _sell_cancel_enabled() -> bool:
+    """`SELL_CANCEL_UNFILLED=0` ⇒ 完全回到 v1.1.56 行為（不取消、不重送）。"""
+    return _truthy(os.getenv("SELL_CANCEL_UNFILLED"), True)
+
+
+def _sell_resend_slip_pct() -> float:
+    try:
+        return max(0.0, float(os.getenv("SELL_RESEND_SLIP_PCT", "0.3")))
+    except (TypeError, ValueError):
+        return 0.3
+
+
+def _sell_resend_max() -> int:
+    """重送次數。**硬上限 1**：多送一次就可能把沖銷成本疊上去、也吃掉下單窗口。"""
+    try:
+        return min(1, max(0, int(os.getenv("SELL_RESEND_MAX", "1"))))
+    except (TypeError, ValueError):
+        return 1
+
+
+def tick_size(price) -> float:
+    """台股升降單位（100–500 元 0.5、500–1000 元 1、1000 以上 5 …）。"""
+    try:
+        px = float(price)
+    except (TypeError, ValueError):
+        return 0.01
+    for upper, tick in _SELL_TICKS:
+        if px < upper:
+            return tick
+    return 5.0
+
+
+def sell_limit_price(px, slip_pct=None) -> float:
+    """賣出重送價 ＝ 現價 ×(1 − slip%)，**向下取到合法 tick**（確保掛得出去、不追高）。
+
+    回 0.0 表示取不到可用價格（呼叫端就不要送單）。
+    """
+    try:
+        base = float(px)
+    except (TypeError, ValueError):
+        return 0.0
+    if base <= 0:
+        return 0.0
+    pct = _sell_resend_slip_pct() if slip_pct is None else max(0.0, float(slip_pct))
+    tick = tick_size(base)
+    target = base * (1.0 - pct / 100.0)
+    steps = int(target / tick + 1e-9)          # 向下取整：寧可便宜一點，也不要掛不掉
+    out = round(steps * tick, 4)
+    return out if out > 0 else round(tick, 4)
+
+
+def _place_sell(broker, symbol, shares, price=None):
+    """送賣單（有 provider 支援 `price=` 才帶指定價；其餘呼叫端行為不變）。"""
+    if price is None:
+        return broker.place_order(symbol, "sell", shares)
+    try:
+        import inspect
+        params = inspect.signature(broker.place_order).parameters
+        if "price" not in params:
+            return broker.place_order(symbol, "sell", shares)
+    except (TypeError, ValueError):
+        return broker.place_order(symbol, "sell", shares)
+    return broker.place_order(symbol, "sell", shares, price=price)
+
+
+def _current_price(broker, symbol):
+    try:
+        px = float(broker.get_current_price(symbol) or 0.0)
+    except Exception:
+        return 0.0
+    return px if px > 0 else 0.0
+
+
+def _weighted_price(parts):
+    """`[(股數, 價格), …]` → 加權平均價（記帳用；沒有成交回 0）。"""
+    tot = sum(q for q, _ in parts if q and q > 0)
+    if tot <= 0:
+        return 0.0
+    return round(sum(q * p for q, p in parts if q and q > 0 and p) / tot, 4)
+
+
+def inventory_sold_qty(broker, symbol):
+    """券商即時庫存的「**當日賣出成交量** `qty_sm`」→ 股數；查不到回 `None`。
+
+    為什麼要有第二來源：`check_fill()` 讀的是成交回報，模擬環境常常「下單當下還查不到」
+    （12/02 的 772 股賣單就是 `resolve_fill()` 回 `None`、直到庫存才看到 `qty_sm=1`）。
+    這裡刻意**不**回 0 代表「沒成交」——查不到就是 `None`，避免又把「不知道」當成「0」。
+    """
+    q = getattr(broker, "query_inventories", None)
+    if q is None:
+        return None
+    try:
+        rows = q()
+    except Exception:
+        return None
+    if not isinstance(rows, list) or not rows:
+        return None
+    total, hit = 0, False
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        if str(r.get("stk_no") or "").strip() != str(symbol).strip():
+            continue
+        hit = True
+        try:
+            total += int(float(str(r.get("qty_sm") or 0).replace(",", "")))
+        except (TypeError, ValueError):
+            pass
+    return total if hit else None
+
+
+def _sell_filled_total(broker, symbol, requested=None):
+    """**當日累計**已成交賣出股數（成交回報優先、庫存 `qty_sm` 備援）；都查不到回 `None`。
+
+    ⚠️ 兩個來源都是「當日累計」，不是「這一筆」⇒ 呼叫端只能取 `max()`，不能相加。
+    """
+    v = resolve_fill(broker, symbol, "sell", None, requested)
+    if v is not None:
+        return int(v)
+    return inventory_sold_qty(broker, symbol)
+
+
+def settle_unfilled_sell(broker, symbol, requested, filled, order_ret, price=None,
+                         label="賣出", window_open=True, notify_fn=None):
+    """賣單成交不足時的收尾：**取消未成交餘量 →（確認取消後）用可成交價重送一次**。
+
+    `filled` ＝ 先前的 `resolve_fill()` 結果（`None` ＝ 查不到成交）。
+    回傳 dict（呼叫端據此記帳）：
+
+    | 欄位 | 意義 |
+    |---|---|
+    | `filled` | 已確認成交股數；`None` ＝ 仍無法確認（要寫待對帳） |
+    | `price` | 記帳用均價（多筆成交時加權） |
+    | `pending_shares` | 尚未確認的股數（`filled is None` 時寫進待對帳佇列） |
+    | `cancelled` / `cancelled_reason` | 券商是否回報取消成功／失敗原因 |
+    | `resent` / `resent_price` | 是否重送過、重送價 |
+    | `notes` | 要印在 log／TG 的說明 |
+
+    ⚠️ 硬規則：`cancel["ok"]` 為真才准重送（真錢上「取消未確認又重送」＝賣超違約）。
+    """
+    req = int(requested or 0)
+    got = None if filled is None else max(0, int(filled))
+    out = {"filled": got, "price": float(price or 0.0), "pending_shares": 0,
+           "cancelled": False, "cancelled_reason": "", "resent": False, "resent_price": 0.0,
+           "order_ret": order_ret, "notes": []}
+    if req <= 0:
+        return out
+    if got is not None and got >= req:
+        return out                                   # 已足額成交：不動用取消
+    if not _sell_cancel_enabled():
+        if got is None:
+            out["pending_shares"] = req
+        return out
+
+    remaining = req - (got or 0)
+    cancel = getattr(broker, "cancel_remaining", None)
+    if cancel is None:
+        out["cancelled_reason"] = "provider 不支援取消（沒有 cancel_remaining）"
+        out["notes"].append(f"⚠️ {symbol} 取消未確認（{out['cancelled_reason']}）⇒ 不重送，留待對帳")
+        if got is None:
+            out["pending_shares"] = req
+        return out
+    try:
+        cres = cancel(symbol, order_ret, remaining)
+    except Exception as e:
+        cres = {"ok": False, "reason": f"{type(e).__name__}: {e}"}
+    if not (isinstance(cres, dict) and cres.get("ok")):
+        out["cancelled_reason"] = str((cres or {}).get("reason") or "取消未確認")
+        out["notes"].append(f"⚠️ {symbol} 取消未確認（{out['cancelled_reason']}）⇒ 不重送，留待對帳")
+        if got is None:
+            out["pending_shares"] = req
+        return out
+
+    # ── 取消成功：先重新確認成交（成交回報 → 庫存 qty_sm 兩段備援）──────────────
+    out["cancelled"] = True
+    got2 = _sell_filled_total(broker, symbol, req)
+    if got2 is not None:
+        got = max(got or 0, int(got2))
+    out["filled"] = got
+    out["notes"].append(f"🧾 {symbol} 未成交餘量已取消（券商確認，剩 {remaining} 股）")
+    if got is not None and got >= req:
+        out["price"] = float(price or out["price"] or 0.0)
+        return out
+    if got is None:
+        # 取消成功、但成交多少仍然查不到 ⇒ **不重送**（不知道已成交多少就重送＝可能賣超）
+        out["pending_shares"] = remaining
+        out["notes"].append(f"⚠️ {symbol} 已成交股數仍查不到 ⇒ 不重送，留待對帳（餘 {remaining} 股）")
+        return out
+    # 取消後成交量可能比送單當下多（券商回報晚到／庫存 qty_sm）⇒ 剩餘股數必須**重算**，
+    # 否則會把已經成交的那幾股再賣一次（真錢＝賣超）。
+    remaining = req - int(got)
+    out["pending_shares"] = 0
+    if remaining <= 0:
+        out["price"] = float(price or out["price"] or 0.0)
+        return out
+
+    # ── 重送（嚴格一次）─────────────────────────────────────────────
+    if _sell_resend_max() < 1 or _sell_resend_slip_pct() <= 0:
+        return out
+    if not window_open:
+        out["notes"].append(f"⚠️ {symbol} 已在收盤／非下單窗口 ⇒ 不重送（餘 {remaining} 股）")
+        return out
+    px_now = _current_price(broker, symbol)
+    new_px = sell_limit_price(px_now, _sell_resend_slip_pct()) if px_now > 0 else 0.0
+    if new_px <= 0:
+        out["notes"].append(f"⚠️ {symbol} 取不到報價 ⇒ 不重送（餘 {remaining} 股）")
+        if got is None:
+            out["pending_shares"] = remaining
+        return out
+    ret2 = _place_sell(broker, symbol, remaining, price=new_px)
+    if isinstance(ret2, dict) and ret2.get("error"):
+        out["notes"].append(f"⚠️ {symbol} 重送失敗（{ret2.get('error')}）⇒ 留待對帳")
+        return out
+    sent_px = 0.0
+    if isinstance(ret2, dict):
+        try:
+            sent_px = float(ret2.get("sent_price") or 0.0)
+        except (TypeError, ValueError):
+            sent_px = 0.0
+    sent_px = sent_px or new_px
+    out["resent"] = True
+    out["resent_price"] = sent_px
+    out["order_ret"] = ret2
+    out["notes"].append(f"↻ {symbol} 已取消餘量 ⇒ 用 {sent_px:.2f} 重送 1 次"
+                        f"（滑價 {_sell_resend_slip_pct():g}%、{remaining} 股）")
+    # 重送後再查「當日累計」成交量（兩個來源都是累計 ⇒ 取 max，不相加）
+    g3 = _sell_filled_total(broker, symbol, remaining)
+    if g3 is None:
+        # 重送的成交又查不到 ⇒ 舊語意：先依送單股數記帳，同時落地待對帳
+        out["filled"] = int(got) + remaining
+        out["pending_shares"] = remaining
+        out["price"] = _weighted_price([(int(got), price or 0.0), (remaining, sent_px)])
+        out["notes"].append(f"🧾 {symbol} 重送成交未確認 ⇒ 先依送單股數記帳、已記待對帳")
+        return out
+    total = max(int(got), int(g3))
+    out["filled"] = total
+    resend_filled = max(0, total - int(got))
+    out["price"] = (_weighted_price([(int(got), price or 0.0), (resend_filled, sent_px)])
+                    or sent_px)
+    if total < req:
+        out["notes"].append(f"⚠️ {symbol} 重送後仍只成交 {total}/{req} 股 ⇒ 剩餘留待下次訊號")
+    return out
+
+
 def sell_with_fill_check(broker, symbol, shares, notified, today_str, notify_fn, action_label):
     """賣出 + 成交確認。回傳 (實際賣出股數, 更新後 notified, 下單回傳值)。
 
@@ -316,15 +574,26 @@ def sell_with_fill_check(broker, symbol, shares, notified, today_str, notify_fn,
     ⚠️ 2026-11-06：連「無法確認 → 全成交」這條出口也要對帳股數——券商整股規則會把
     `shares` 改掉（餘數 ≥500 進位、<500 捨去），賣 1,584 股可能實際只賣 1,000 股
     ⇒ 一律回傳 `reconcile_order_qty(shares, order_ret)`（同買進側口徑）。
+    ⚠️ 2026-12-03（v1.1.57）：成交不足時先 `settle_unfilled_sell()`（取消未成交餘量，
+    確認取消後才用可成交價重送一次）；呼叫端的 `intraday_trade_window` 已保證在下單時段內。
     """
     order_ret = broker.place_order(symbol, "sell", shares)
     filled = resolve_fill(broker, symbol, "sell", order_ret, shares)
+    if filled is None or (filled is not None and filled < shares):
+        _st = settle_unfilled_sell(broker, symbol, shares, filled, order_ret,
+                                   price=order_fill_price(order_ret, 0.0), label=action_label,
+                                   window_open=True)
+        for _n in _st["notes"]:
+            print(_n)
+        if _st["filled"] is not None:
+            filled = _st["filled"]
+        order_ret = _st["order_ret"]
     if filled is not None and filled <= 0:
         notified = notify_order_failure(symbol, "委託未成交（排隊中）", notified, today_str,
                                         notify_fn, action=action_label)
         return 0, notified, order_ret
     if filled is not None and filled < shares:
-        print(f"⚠️ {symbol} {action_label}部分成交 {filled}/{shares} 股，餘額續留")
+        print(f"⚠️ {symbol} {action_label}部分成交 {filled}/{shares} 股，餘額已取消／留待下次訊號")
         return filled, notified, order_ret
     done = reconcile_order_qty(shares, order_ret)
     if int(done) != int(shares):

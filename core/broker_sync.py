@@ -14,20 +14,38 @@
 
 | 情況 | 意義 | 處置 |
 |---|---|---|
-| 帳本說賣 Q、券商只成交 M < Q | **還有 Q−M 股在手上** | **預設直接補回** holdings（避免明天重複買） |
+| 帳本說賣 Q、券商只成交 M < Q | **還有 Q−M 股在手上** | **預設直接修**（避免明天重複建倉） |
 | 帳本說買 Q、券商只成交 M < Q | 帳本高估持股 | **預設只告警**（`BROKER_SYNC_TRIM=1` 才真的減）——減錯會讓程式明天多買 |
 | 該代號在券商成交回報裡完全沒有 | 模擬環境 API 只回當日、可能缺漏 | **不動帳**，只告警（「查不到 ≠ 沒發生」） |
 
 賣出方向之所以敢自動修：**補回持股是保守方向**（最壞情況是少買一次）；買入方向的減帳是激進方向
 （最壞情況是重複建倉）。真錢上線前應改成以券商庫存 `qty_b` 為主，並人工確認。
 
+## 2026-12-02（v1.1.56）：修法從「加減 delta」改成「改 CSV → 重算三本帳」
+
+事故：2603 送 772 股零股賣單只成交 **1 股**（`qty_sm=1`）。
+① 13:2x 的 `_reconcile_stock_pending()`（當日即時對帳）先把 771 股加回 holdings ⇒ 771；
+② 13:45 的 `run_daily()` 又拿「CSV 說賣 772、券商只成 1」的缺口 **再加一次** ⇒ **1,542 股幻影**；
+③ 而且它只寫 `holdings.json`、沒同步主程式的記憶體 ⇒ 下一次 `save_holdings()` 會把修正蓋掉
+（`🚨 記憶體/磁碟漂移：2603 mem=771 disk=1542`），重啟後由磁碟版（錯的）勝出。
+
+⇒ 現在 `run_daily()` 對「實際成交 ≠ 帳本」的處理改成：
+
+1. 用 `rewrite_csv_text()` 把 `performance.csv` 那列的 `quantity`（與單列時的 `cost`）改成**券商實成量**；
+2. 以修正後的 CSV 跑 FIFO，重算**受影響代號**的未平倉股數與成本；
+3. 用同一組數字寫 `holdings.json` 與 `stock_allocation.json`（原子寫入，先備份）。
+
+這樣做天生去重（同一天再跑一次，缺口腔已不存在 ⇒ 不再動帳），也順帶解掉
+「holdings 有、CSV 找不到買進」這類漂移（CSV 是成交權威，一起被修正）。
+呼叫端（`selfselect_trader.py`）必須把回傳的 `changed` 套回記憶體。
+
 ## 可用介面
 
 - `matched_by_symbol(broker_transactions)` — 券商成交回報 → `{(代號, 'BUY'/'SELL'): 股數}`
 - `book_trades_on(trades, date_str)` — `performance.csv` 的列 → `{(代號, side): 股數}`
 - `plan_adjustments(book, matched)` — 純函式，產出 `[{sid, side, book, broker, delta, action, apply}]`
-- `apply_adjustments(holdings, adjustments)` — 回傳新 holdings（不寫檔）
-- `run_daily(broker, ...)` — 讀檔／查券商／修正／寫稽核（`logs/broker_reconcile.jsonl`）
+- `apply_adjustments(holdings, adjustments)` — 回傳新 holdings（不寫檔；舊的 delta 語意，留給歷史補帳工具）
+- `run_daily(broker, ...)` — 讀檔／查券商／改 CSV／重算三本帳／寫稽核（`logs/broker_reconcile.jsonl`）
 """
 from __future__ import annotations
 
@@ -38,6 +56,7 @@ from pathlib import Path
 
 PERF_FILE = "logs/performance.csv"
 HOLDINGS_FILE = "logs/holdings.json"
+ALLOC_FILE = "logs/stock_allocation.json"
 AUDIT_FILE = "logs/broker_reconcile.jsonl"
 
 _SIDE_MAP = {"B": "BUY", "BUY": "BUY", "S": "SELL", "SELL": "SELL"}
@@ -286,15 +305,21 @@ def _audit(rec: dict, path: str | Path = AUDIT_FILE) -> None:
 
 def run_daily(broker, date_str: str | None = None, perf_path: str | Path = PERF_FILE,
               holdings_path: str | Path = HOLDINGS_FILE, audit_path: str | Path = AUDIT_FILE,
-              apply_trim=None) -> dict:
-    """收盤後對帳：`performance.csv`（帳）× 券商當日成交回報（券商）→ 修正 holdings。
+              apply_trim=None, alloc_path: str | Path = ALLOC_FILE) -> dict:
+    """收盤後對帳：`performance.csv`（帳）× 券商當日成交回報（券商）→ 修正三本帳。
 
-    **只修正帳本、不下單**。回傳報告 dict（`ok`／`plan`／`changed`／`errors`／`summary`）。
+    **只修正帳本、不下單**。回傳報告 dict
+    （`ok`／`plan`／`changed`／`csv_rewrites`／`errors`／`summary`）。
+
+    2026-12-02（v1.1.56）起不再把缺口 delta 加到現有 holdings（那會和當天的
+    `_reconcile_stock_pending()` 補兩次）。改成「改 CSV 成交股數 → 用 CSV 跑 FIFO 重算
+    holdings／分帳本」：重複執行天然無害，且 CSV 與 holdings 不會各說各話。
     """
-    from core.books import read_trades
+    from core.books import atomic_write_json, fifo_open_positions, read_trades
 
     day = date_str or datetime.now().strftime("%Y-%m-%d")
-    report = {"date": day, "ok": False, "plan": [], "changed": {}, "errors": {}, "summary": ""}
+    report = {"date": day, "ok": False, "plan": [], "changed": {}, "csv_rewrites": [],
+              "errors": {}, "summary": ""}
     try:
         tx = None
         q = getattr(broker, "query_transactions", None)
@@ -323,6 +348,39 @@ def run_daily(broker, date_str: str | None = None, perf_path: str | Path = PERF_
         _audit(report, audit_path)
         return report
 
+    unknown = [p for p in plan if p["action"] == "unknown"]
+    alerts = [p for p in plan if p["action"] != "unknown"]
+    todo = [p for p in plan if p.get("apply")]
+
+    # ── ① 把 CSV 的成交股數改成券商實成量（唯一權威）──────────────────────
+    touched: list = []
+    if todo:
+        try:
+            text = Path(perf_path).read_text(encoding="utf-8")
+        except Exception as e:
+            report["errors"]["perf"] = f"{type(e).__name__}: {e}"
+            text = None
+        if text is not None:
+            new_text = text
+            for p in todo:
+                new_text, rows, note = rewrite_csv_text(
+                    new_text, day, p["sid"], p["side"], int(p["broker"]),
+                    cost=p.get("broker_cost"))
+                report["csv_rewrites"].append({"sid": p["sid"], "side": p["side"],
+                                               "book": p.get("book"), "broker": p.get("broker"),
+                                               "rows": len(rows or []), "note": note})
+                if rows:
+                    touched.append(p["sid"])
+            if new_text != text:
+                try:
+                    bak = Path(str(perf_path) + '.bak_booksync_' + datetime.now().strftime('%Y%m%d-%H%M%S'))
+                    bak.write_text(text, encoding="utf-8")
+                    Path(perf_path).write_text(new_text, encoding="utf-8")
+                except Exception as e:
+                    report["errors"]["write_csv"] = f"{type(e).__name__}: {e}"
+                    touched = []
+
+    # ── ② 用修正後的 CSV 重算「受影響代號」的未平倉（holdings ＋ 分帳本）──────
     holdings = {}
     try:
         hp = Path(holdings_path)
@@ -331,23 +389,59 @@ def run_daily(broker, date_str: str | None = None, perf_path: str | Path = PERF_
     except Exception as e:
         report["errors"]["holdings"] = str(e)
     before = {str(k): int(_num(v)) for k, v in holdings.items()}
-    after = apply_adjustments(before, plan)
-    changed = {k: (before.get(k, 0), after.get(k, 0)) for k in set(before) | set(after)
-               if before.get(k, 0) != after.get(k, 0)}
-    report["changed"] = changed
-    if changed:
+    after = dict(before)
+    alloc = {}
+    try:
+        ap = Path(alloc_path)
+        if ap.exists():
+            alloc = json.loads(ap.read_text(encoding="utf-8")) or {}
+    except Exception as e:
+        report["errors"]["alloc"] = str(e)
+    if touched:
         try:
-            Path(holdings_path).write_text(
-                json.dumps({k: v for k, v in after.items() if v > 0}, ensure_ascii=False, indent=4),
-                encoding="utf-8")
+            all_trades = read_trades(str(perf_path))
+            open_pos = fifo_open_positions(all_trades)[0]
+        except Exception as e:
+            report["errors"]["fifo"] = f"{type(e).__name__}: {e}"
+            all_trades, open_pos = [], {}
+        # CSV 有沒有該代號的「買進列」決定要不要信 FIFO：
+        #   有 ⇒ FIFO 是完整書（唯一真相），重複執行天然無害（12/02 的雙重補帳就是這樣被解掉）；
+        #   沒有 ⇒ CSV 不完整（歷史人工建倉／重置前部位），FIFO 會算出 0 ⇒ 退回舊的 delta 語意
+        #          （保守方向：寧可留住股票，也不要隔天重複建倉）。
+        buy_sids = {str(t.get("symbol") or "").strip() for t in all_trades
+                    if _side(t.get("action")) == "BUY"}
+        for p in todo:
+            sid = p["sid"]
+            if sid not in touched:
+                continue
+            if sid in buy_sids:
+                shares, cost = open_pos.get(sid, (0, 0.0))
+                after[sid] = int(shares)
+                cur = alloc.setdefault(sid, {"total_buy_cost": 0, "total_buy_shares": 0})
+                if isinstance(cur, dict):
+                    cur["total_buy_shares"] = int(shares)
+                    cur["total_buy_cost"] = float(round(cost, 2))
+            else:
+                fallback = int(max(0, before.get(sid, 0) + (p.get("book", 0) - p.get("broker", 0))))
+                after[sid] = fallback
+                report["fifo_fallback"] = sorted(set(report.get("fifo_fallback") or []) | {sid})
+
+    changed = {k: (before.get(k, 0), after.get(k, 0))
+               for k in set(before) | set(after) if before.get(k, 0) != after.get(k, 0)}
+    report["changed"] = changed
+    if changed or touched:
+        try:
+            # ⚠️ `atomic_write_json` 內的 file_lock 是字串運算 ⇒ 一定要傳 str（傳 Path 會 TypeError）
+            atomic_write_json(str(holdings_path), {k: v for k, v in after.items() if v > 0})
+            if touched:
+                atomic_write_json(str(alloc_path), alloc)
             report["ok"] = True
         except Exception as e:
-            report["errors"]["write"] = str(e)
+            report["errors"]["write"] = f"{type(e).__name__}: {e}"
     else:
         report["ok"] = not report["errors"]
-    unknown = [p for p in plan if p["action"] == "unknown"]
-    alerts = [p for p in plan if p["action"] != "unknown"]
     report["summary"] = (f"成交比對 {len(book)} 筆｜調整 {len(alerts)} 筆｜"
-                         f"缺漏 {len(unknown)} 筆｜實際改帳 {len(changed)} 檔")
+                         f"缺漏 {len(unknown)} 筆｜實際改帳 {len(changed)} 檔"
+                         + (f"｜改 CSV {len(report['csv_rewrites'])} 筆" if report["csv_rewrites"] else ""))
     _audit(report, audit_path)
     return report

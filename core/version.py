@@ -9,10 +9,11 @@
 
 ## 版本沿革
 
-> **線上部署狀態（2026-11-23 更新）**：VM `tw_selfselect_bot` 目前跑 **v1.1.45**
-> （banner `build 2026-11-23 10:41:08／指紋 24da234c`，使用者 11/23 10:57 手動部署；A+B+C 閘門當天即驗收）。
-> **v1.1.54 尚未部署**（`reset_paper_trading` 清單補上停泊／待對帳狀態檔）；
-> `deploy_source.sh` 一律由使用者手動執行。
+> **線上部署狀態（2026-12-03 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.58**
+> （banner `build 2026-12-02 23:43:57／指紋 38033cd2`，2026-12-02 23:50 由使用者手動部署）。
+> **v1.1.59 待部署**：撤單改成「查 `get_order_results()` 那一列再撤」——
+> v1.1.57／58 因為欄位名找錯（`order_no` vs 玉山實際的 `ord_no`）＋把 `place_order` 的回報當 payload
+> （缺 `ap_code`）而**永遠撤不了單**，等於功能沒生效。`deploy_source.sh` 一律由使用者手動執行。
 > ⚠️ `.env` **不隨部署同步**（`deploy_source.sh` 會保留 VM 上既有的 `.env`）⇒ A/C 閘門預設就開，
 > 不需要加任何設定；要關閉才需要在 VM 的 `.env` 加 `PARK_MARKET_FILTER=false` 並重啟容器。
 
@@ -24,6 +25,83 @@
   依使用者裁定「**非程式本身的變更不要動版號**」**撤回**，程式版本回到 `1.1.3`。
   教材／文件／`.env`／cache／報告 JSON 的變更一律不升版號；只有 `core/`、`scripts/`、`strategies/`、`data/`、`utils/`、
   `selfselect_trader.py` 這類執行期程式的修改才 +1。
+- `1.1.59`（2026-12-03）**撤單真的能用了**：改用「查今日委託明細那一列」再撤（`data/esun_provider.py`）。
+  盤中在模擬帳實測，抓到 v1.1.57／58 兩個讓撤單**永遠失敗**的原因：
+  ① 欄位名是 **`ord_no`**，不是 `order_no`（舊碼 grep `order_no` ⇒ 永遠回 `no_order_id`）；
+  ② `place_order()` 回報**不含 `ap_code`／`stock_no`**，把它當 `cancel_order(order_result)` 的參數會讓
+     玉山核心在 `order_model.rs:126` panic（`KeyError('work_date')`）。
+  ⇒ 新增 `order_results()`（今日委託明細，失敗回 `[]`）與 `_find_order_row()`：先用 `ord_no` 精確找，
+  沒有 `ord_no` 時只在「同代號可取消委託剛好一張」才動（避免撤錯單）；`cancel_order(那一列)` 不帶參數＝
+  取消全部餘量；成功要驗**回應內容**（`ret_code == "000000"` **且**事後 `celable != "1"`），
+  任何一項不成立都回 `ok=False`（呼叫端就不重送）。
+  **實測證據（2026-12-03 10:27–10:32，模擬帳）**：掛 1 股零股買單 → 委託明細拿到
+  `{ord_no:"Z0040", work_date:"20261203", stock_no:"0050", ap_code:"5", org_qty:0.001, org_qty_share:1,
+  celable:"1"}` → `cancel_order(那一列)` 回 `{"ret_code":"000000"}` → 事後 `celable:"2"`、`cel_qty_share:1`
+  ⇒ **玉山模擬環境支援撤單**。另外發現模擬撮合**不看價格**（掛低於市價 5% 的買單照樣成交），
+  所以探針可能出現「還沒撤就成交」，那是環境行為、不是程式錯誤。
+  測試：`test/test_exit_cancel_resend.py` 26 支（改用真實 payload 形狀；新增委託明細查找、`ord_no`／
+  `order_no` 相容、同代號多張不猜、事後仍 `celable=1` 不算成功、業務錯誤碼、查詢失敗降級）。
+- `1.1.58`（2026-12-03）**取消功能的致命誤判修正**（`data/esun_provider.cancel_remaining()`）。
+  發現方式：v1.1.57 上線後用**編造的 `order_no`** 實打一次取消（`scripts/probe_cancel.py --fake-cancel`，
+  不建立任何委託），玉山編譯核心回 `PanicException: … KeyError('work_date')`（`order_model.rs:126` panic），
+  而舊碼只寫 `except Exception` —— **`pyo3_runtime.PanicException` 不是 `Exception` 的子類**
+  ⇒ 執行緒死掉、`raw` 留空，`cancel_remaining()` 卻回 `ok=True` ⇒ `settle_unfilled_sell()` 接著**重送**
+  ⇒ 真錢上就是「該取消的單沒取消、又送了一張」＝賣超。
+  修法：① worker 改接 `BaseException`（PanicException／KeyboardInterrupt 都會被記錄成失敗）；
+  ② **回應為 `None` 不算成功**（沒有內容 ≠ 已取消）。測試 +2 支（`PanicException` 替身、空回應）。
+  附帶確認（同一支探針）：玉山核心**確實會處理取消請求**（不是空殼），缺的是 `place_order` 回報裡的
+  完整欄位（`work_date` 等）⇒ 真正的端到端驗證要盤中掛 1 股再撤（`probe_cancel.py --apply`）。
+- `1.1.57`（2026-12-03）**賣單未成交餘量一律取消；確認取消後才用可成交價重送一次**。
+  **交易行為變更**（`.env` 旋鈕全部有安全預設；`SELL_CANCEL_UNFILLED=0` 即回到 v1.1.56 行為）。
+  起因（12/02）：2603 送 772 股零股賣單只成 1 股——限價掛在當時成交價、之後價格走低，
+  **那張單整天留在市場上**（13:45 快照 `price_mkt=256` vs 送單價 `264.50`）。帳本當天已把沒賣掉的
+  771 股加回，若那張活單之後成交，帳本與券商就再次分岔（12/02 的雙重補帳事故同源）。
+  ① `data/esun_provider.py`：`place_order(..., price=None)` 可指定送單價（預設行為不變）；
+  新增 `cancel_remaining(symbol, order_ret)` —— **只用 `sdk.cancel_order(order_result)` 不帶參數**
+  （＝取消全部餘量），刻意避開 `cel_qty`／`cel_qty_share` 的「保留量」語意與零股 ×1000 的單位陷阱；
+  缺 `order_no` 或 SDK 失敗一律回 `ok=False`（**不猜、不重送**）；獨立逾時 `CANCEL_TIMEOUT_SEC`（預設 10 秒）。
+  ② `core/live_utils.py`：`settle_unfilled_sell()` ＝ 取消餘量 →（**券商確認取消後**）用
+  `sell_limit_price(現價, SELL_RESEND_SLIP_PCT)` 重送**一次**；成交量以「當日累計」為準（成交回報優先、
+  庫存 `qty_sm` 備援，兩者取 `max()` 不相加）；**取消成功但成交量仍查不到 ⇒ 不重送**（避免賣超）；
+  取消後剩餘股數重算（第一版漏了這步，測試抓到會多賣已成交的部分）。
+  ③ 三條賣出全部接線：策略賣出（含硬停損）、`park_release_all()`（0050 釋出）、
+  `sell_with_fill_check()`（孤兒清倉）。待對帳只登記「重送那段仍查不到」的量。
+  旋鈕：`SELL_CANCEL_UNFILLED=1`、`SELL_RESEND_SLIP_PCT=0.3`、`SELL_RESEND_MAX=1`（硬上限 1）、`CANCEL_TIMEOUT_SEC=10`。
+  測試：`test/test_exit_cancel_resend.py` 21 支（取消＋重送成交、取消後量仍不明不重送、取消失敗不重送、
+  足額成交不動用取消、窗口外不重送、庫存第二來源、累計量取 max、`place_order(price=…)`、
+  provider 取消全部、原始碼守門「重送必須排在確認取消之後」）。
+  ⚠️ 外部 SDK 行為未經實跑驗證 ⇒ 市場時段跑 `scripts/probe_cancel.py --apply`（預設 dry-run、
+  只在模擬環境、只掛 1 股買單後立刻取消）確認 `place_order` 回報含 `order_no` 且取消可用。
+- `1.1.56`（2026-12-02）**收盤對帳「雙重補帳」與記憶體漂移修正**（`core/broker_sync.py`＋`selfselect_trader.py`）。
+  **帳務修正，交易行為不變**（還是在 13:45 只修帳、不下單）。
+  事故（VM 12/02）：2603 送 772 股**零股**賣單，券商只成交 **1 股**（`qty_sm=1`、`transactions.qty=1`、`make=263`）。
+  ① 13:2x `_reconcile_stock_pending()` 先把 771 股加回 holdings（771）；
+  ② 13:45 `run_daily()` 又拿同一筆缺口再加一次 ⇒ **1,542 股幻影**（真值 771）；
+  ③ 它只寫 `holdings.json`、沒同步記憶體 ⇒ `🚨 記憶體/磁碟漂移：2603 mem=771 disk=1542`，
+  重啟後由磁碟版（錯的）勝出。當天 22:10 已用 `scripts/broker_shortfall_repair.py --snapshot … --apply` 修回
+  （CSV SELL 772→1、holdings 1,542→771、分帳本 771）。
+  修法：① `run_daily()` 改成「用 `rewrite_csv_text()` 把 CSV 成交股數改成券商實成量 → 以修正後 CSV 跑 FIFO
+  重算受影響代號的 holdings 與 `stock_allocation`（原子寫入、CSV 先備份）」，**不再對現有 holdings 加減 delta**
+  ⇒ 冪等（同一天再跑不會重複補）；CSV 沒有該代號買進列時（歷史人工建倉）退回舊 delta 語意
+  （保守方向：寧可留住股票，也不要隔天重複建倉）。② 主程式把 `changed` 套回記憶體、分帳本重新載入，
+  漂移警告消失；只有 CSV 被校正、持股未變時也發一則 TG（不再靜默）。
+  測試：`test/test_broker_sync.py` 29 支（新增 6 支：12/02 情境不得重複補帳且冪等、沒跑當日對帳也能落到 FIFO、
+  買進少成交預設不動／`apply_trim` 才動、券商查不到不動、CSV 備份、主程式記憶體同步守門）。
+- `1.1.55`（2026-12-01）**「自選股自動選股」通知的 Telegram 400 修好**（純通知，交易行為完全不變）。
+  背景（VM 12/01 log）：`⚠️ Telegram Markdown 被拒（400）⇒ 降級純文字：🤖 *自選股自動選股完成*…`
+  ⇒ 每月 D1/D2 那 1–2 則選股通知掉格式。實測（用 `chat_id=0` 觀察 Telegram 的解析結果，不會真的送出）：
+  `**粗體**`、`['2207']`、`` `.env` ``、`13:25–13:30` **都不會** 400 ⇒ 推翻 v1.1.39 註解「`**` 是 MarkdownV2
+  語法會壞掉」的推論；**只有落單的 `_` 與落單的 `[` 會**（`keep_wait` → `can't parse entities`；
+  `[abc` 會、`abc]` 不會）。
+  根因：`_notify_text()` 把選股腳本 summary 原文塞進訊息（結尾就是 `（keep_wait 0.0%、合計 100.0%）`），
+  而 `md_ok()` 只數整串奇偶 ⇒ `keep_wait` 那 1 個底線被 code span 內的 3 個
+  （`` `VM_pick` ``／`` `VM_sync_env` ``）湊成偶數 ⇒ 閘門放行 ⇒ Telegram 仍 400 降級。
+  ① `core/selfselect_scheduler.py::_notify_text()`：動態 body／picks／失敗原因一律過 `escape_md()`
+  （`**` 改 `*`，legacy 只認單星號）；② `utils/telegram.py::md_ok()`：先剔除 code span 再數
+  `*`／`_`／`` ` `` 奇偶，中括號改用**掃描**（每個未轉義的 `[` 都要有後續 `]`；多出來的 `]` 不算錯——
+  舊的「數量相等」規則會把 `\\['2207']` 這種正確轉義判成壞訊息）。
+  測試：`test/test_telegram_markdown_escape.py` +5 支（code span 內的底線不算、舊版放行的實例必須被抓、
+  成功／失敗通知整則必須 `md_ok`）；`test/test_selfselect_scheduler.py` 成功案例加 `md_ok` 斷言。
 - `1.1.54`（2026-11-26）**「從零重來」補清停泊帳與待對帳**（`scripts/reset_paper_trading.py` 的 `STATE_FILES`）。
   背景：模擬帳 11/09 起多次「送單全記、實際半成」累積出隱性槓桿（11/26 實測持股成本 617,555 ＋ 停泊 825,575
   ＝ 1,443,130 > 本金 100 萬，`cash_available` 永遠 0）；但 `STATE_FILES` 原本**沒有**停泊檔案
@@ -522,7 +600,7 @@ import hashlib
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.54"
+APP_VERSION = "1.1.59"
 
 # ── 建置標記 ─────────────────────────────────────────────────────────────
 # ⚠️ 這裡**不是**「程式啟動時間」。原本 banner 用 `datetime.now()` 當 BUILD_DATE，

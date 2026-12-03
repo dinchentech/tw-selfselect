@@ -26,7 +26,7 @@ from utils.telegram import send_trade_alert, send_telegram_message, escape_md
 from core.risk_manager import RiskManager
 from core.live_state import load_json, save_json, load_monthly_budget, save_monthly_budget, check_monthly_budget, update_monthly_spending, load_stock_allocation, save_stock_allocation, ensure_symbol_ledgers, check_stock_cap, update_stock_allocation, load_holdings, save_holdings, update_holdings, load_last_trade_times, save_last_trade_times, load_daily_trades, save_daily_trades, load_processed_capital, save_processed_capital
 from core.live_notifications import send_line_notification, notify_all, send_daily_report, send_closing_summary, send_sleep_notification, send_startup_holdings
-from core.live_utils import get_next_market_open as _next_market_open, resolve_fill, reconcile_order_qty, order_fill_price, load_unknown_orders, record_unknown_order, clear_unknown_order, unknown_order_blocks_buy, broker_holding_qty, sell_with_fill_check, notify_order_failure, sell_stock_allocation, report_due, mark_report_sent, REPORT_STATE_PATH, is_trading_day, close_order_window_open, should_emit_idle_notice, full_position_topup, intraday_trade_window
+from core.live_utils import get_next_market_open as _next_market_open, resolve_fill, reconcile_order_qty, order_fill_price, load_unknown_orders, record_unknown_order, clear_unknown_order, unknown_order_blocks_buy, broker_holding_qty, sell_with_fill_check, notify_order_failure, sell_stock_allocation, report_due, mark_report_sent, REPORT_STATE_PATH, is_trading_day, close_order_window_open, should_emit_idle_notice, full_position_topup, intraday_trade_window, settle_unfilled_sell
 # 整股（board lot）規則的單一出處（2026-11-09，v1.1.36）：買單 sizing 完成後先對齊，
 # 金額／額度檢查才看得到「券商進位後真正會花掉多少」。見 core/lots.py 的停泊超支事故說明。
 from core.lots import board_lot_qty, fit_buy_qty, sell_lot_qty
@@ -723,6 +723,19 @@ def main():
         print(f'↻  停泊釋出 {sym} 股數依整股規則調整：{sh} → {_send} 股（剩 {sh - _send} 股留待零股賣出）')
       ret = broker.place_order(sym, 'sell', _send)
       filled = resolve_fill(broker, sym, 'sell', ret, _send)
+      # 2026-12-03（v1.1.57）：成交不足 ⇒ 取消未成交餘量、（**確認取消後**）用可成交價重送一次。
+      #   停泊釋出在 11/23、11/25 也踩過「送 4,000 只成 1,000」⇒ 同樣的收尾。
+      if (filled is None) or (filled < _send):
+        _settle = settle_unfilled_sell(broker, sym, _send, filled, ret, price=px,
+                                       label='停泊釋出',
+                                       window_open=close_order_window_open(datetime.now()))
+        for _sn in (_settle.get('notes') or []):
+          print(_sn)
+        if _settle.get('filled') is not None:
+          filled = _settle['filled']
+        ret = _settle.get('order_ret') or ret
+        if _settle.get('price'):
+          px = float(_settle['price'])
       # ⚠️ 2026-11-04（與 park_idle_if_due 同一類缺陷的鏡像）：`resolve_fill()` 回 `None` 是
       #    「成交查不到」，不是「沒成交」。舊寫法 `int(filled or 0)` 會當成 0 ⇒ 帳上仍留著停泊股
       #    ⇒ 下次買股前再賣一次（重複賣出／賣到沒有的股數）或永遠卡住賣不掉。
@@ -1669,6 +1682,7 @@ def main():
                 clear_unknown_order(symbol)
                 continue
             # 2026-11-02：買單一律走 `place_buy()`（下單前才釋出停泊部位，賣出不動停泊）。
+            _sell_settle = None
             if USE_REAL_API:
               order_result = (place_buy(symbol, position_size) if (action == 'BUY')
                               else broker.place_order(symbol, action.lower(), position_size))
@@ -1700,6 +1714,21 @@ def main():
                 print(f'📌 {symbol} 記帳價改用實際送單價 {px:.2f} → {_sent_px:.2f}')
                 px = _sent_px
               _filled = resolve_fill(broker, symbol, action, order_result, position_size)
+              _sell_settle = None
+              # 2026-12-03（v1.1.57）：**賣單成交不足**（查不到／部分成交）⇒ 先取消未成交餘量，
+              #   券商回報取消成功後才用「現價 − 滑價」重送一次。為什麼：留著的活單可能稍後成交，
+              #   帳本卻已經把沒賣掉的股數加回去（12/02 的 2603：772 股只成 1 股）。
+              if ((action == 'SELL') and ((_filled is None) or (_filled < position_size))):
+                _sell_settle = settle_unfilled_sell(broker, symbol, position_size, _filled,
+                                                    order_result, price=px, label='賣出',
+                                                    window_open=close_order_window_open(now))
+                for _sn in (_sell_settle.get('notes') or []):
+                  print(_sn)
+                if _sell_settle.get('filled') is not None:
+                  _filled = _sell_settle['filled']
+                order_result = _sell_settle.get('order_ret') or order_result
+                if _sell_settle.get('price'):
+                  px = float(_sell_settle['price'])
               if _filled is not None and _filled < position_size:
                 if _filled <= 0:
                   _order_fail_notified = notify_order_failure(symbol, f'委託未成交（排隊中）{order_result}', _order_fail_notified, today_str, send_telegram_message, action='買入')
@@ -1725,19 +1754,27 @@ def main():
             # 2026-11-25（v1.1.53）：**賣單成交未確認**（`resolve_fill()` 回 None）⇒ 先照送單股數記帳，
             #   同時寫進 `logs/stock_pending.json` 待對帳；下一步窗口用券商 `qty_sm`／快照 `transactions`
             #   把「沒賣掉的股數與成本」加回。未確認的金額也會從 `fit_cash()` 的可用現金扣掉。
-            if (action == 'SELL') and (_filled is None):
-              try:
-                from core import stock_pending as _sp
-                _led0 = (stock_alloc or {}).get(symbol) or {}
-                _sh0 = int(_led0.get('total_buy_shares') or 0)
-                _avg0 = (float(_led0.get('total_buy_cost') or 0.0) / _sh0) if _sh0 > 0 else float(px)
-                _sp.record({'act': 'SELL', 'symbol': symbol, 'shares': int(position_size),
-                            'price': float(px), 'avg': _avg0,
-                            'date': datetime.now().strftime('%Y-%m-%d'),
-                            'ts': datetime.now().strftime('%Y-%m-%dT%H:%M:%S')})
-                print(f'🧾 {symbol} 賣出成交未確認 ⇒ 已記錄待對帳（{int(position_size)} 股 @ {px:.2f}）')
-              except Exception as _spe:
-                print(f'⚠️ {symbol} 待對帳記錄失敗（不影響交易）：{_spe}')
+            if (action == 'SELL'):
+              # 2026-12-03（v1.1.57）：未成交餘量已取消時，只剩「重送那一段」可能成交未確認 ⇒
+              #   待對帳只登記那一段（`pending_shares`），不要把已確認取消／已成交的量再記一次。
+              _pend_shares = 0
+              if (_sell_settle is not None) and int(_sell_settle.get('pending_shares') or 0) > 0:
+                _pend_shares = int(_sell_settle['pending_shares'])
+              elif _filled is None:
+                _pend_shares = int(position_size)
+              if _pend_shares > 0:
+                try:
+                  from core import stock_pending as _sp
+                  _led0 = (stock_alloc or {}).get(symbol) or {}
+                  _sh0 = int(_led0.get('total_buy_shares') or 0)
+                  _avg0 = (float(_led0.get('total_buy_cost') or 0.0) / _sh0) if _sh0 > 0 else float(px)
+                  _sp.record({'act': 'SELL', 'symbol': symbol, 'shares': int(_pend_shares),
+                              'price': float(px), 'avg': _avg0,
+                              'date': datetime.now().strftime('%Y-%m-%d'),
+                              'ts': datetime.now().strftime('%Y-%m-%dT%H:%M:%S')})
+                  print(f'🧾 {symbol} 賣出成交未確認 ⇒ 已記錄待對帳（{int(_pend_shares)} 股 @ {px:.2f}）')
+                except Exception as _spe:
+                  print(f'⚠️ {symbol} 待對帳記錄失敗（不影響交易）：{_spe}')
             rm.log_trade(symbol, signal, px, position_size, exclude_from_daily=False)
             if (action == 'BUY'):
               holdings[symbol] = (holdings.get(symbol, 0) + position_size)
@@ -1859,6 +1896,35 @@ def main():
               print(f"🧾 收盤對帳：修正帳本\n{_lines}")
               send_telegram_message(f'🧾 *收盤對帳：帳本已依券商成交修正*\n{escape_md(_lines)}\n'
                                     rf'（只改帳、未下單；稽核 logs/broker\_reconcile.jsonl）')
+              # 2026-12-02（v1.1.56）：`run_daily` 直接寫磁碟，記憶體沒跟上就會出現
+              #   `🚨 記憶體/磁碟漂移（下一筆 save_holdings 會蓋掉對方）`（12/02 實例：
+              #   broker_sync 把 2603 修成 1542、記憶體還是 771 ⇒ 誰最後寫誰贏，重啟後留下錯的那個）。
+              #   ⇒ 修正結果套回記憶體，分帳本則整份重新載入（它也被 run_daily 重算過）。
+              for _k, _v in _chg.items():
+                if int(_v[1]) > 0:
+                  holdings[_k] = int(_v[1])
+                else:
+                  holdings.pop(_k, None)
+              try:
+                stock_alloc = load_stock_allocation()
+              except Exception as _ae:
+                print(f'⚠️ 分帳本重新載入失敗（不影響交易）：{_ae}')
+              print(f'🧾 收盤對帳：記憶體已同步（{len(_chg)} 檔）')
+            elif _rep.get('csv_rewrites'):
+              # 2026-12-02（v1.1.56）：holdings 不必動、但 CSV 的成交股數被改成券商實成量
+              #   （＝當天即時對帳已經補過帳的那種情況）⇒ 也要讓人看得到，不能靜默。
+              _rw = _rep['csv_rewrites']
+              _lines = '\n'.join(
+                f"{r['sid']} {r['side']}：帳本 {float(r['book'] or 0):.0f} → 券商 {float(r['broker'] or 0):.0f} 股"
+                for r in _rw)
+              print(f"🧾 收盤對帳：已把 CSV 成交股數改成券商實成量（持股無需變動）\n{_lines}")
+              send_telegram_message(f'🧾 *收盤對帳：CSV 已依券商成交修正*\n{escape_md(_lines)}\n'
+                                    rf'（當天即時對帳已補過持股，這裡只校正成交紀錄；'
+                                    rf'稽核 logs/broker\_reconcile.jsonl）')
+              try:
+                stock_alloc = load_stock_allocation()
+              except Exception as _ae:
+                print(f'⚠️ 分帳本重新載入失敗（不影響交易）：{_ae}')
             elif _alerts:
               _lines = '\n'.join(f"{p['sid']} {p['side']}｜帳本 {p['book']:.0f} / 券商 {p['broker']}"
                                   f"｜{p['note']}" for p in _alerts)

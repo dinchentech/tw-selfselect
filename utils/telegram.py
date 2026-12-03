@@ -11,6 +11,10 @@ TG_RETRY_DELAY = 3     # 429 限流後延遲秒數
 # legacy Markdown（parse_mode="Markdown"）的特殊字元。`]` 不必轉義（只有 `[` 會開連結）。
 _MD_SPECIAL = re.compile(r"([_*`\[])")
 
+# 成對的反引號＝code span；裡面的字元 Telegram 一律當字面（不參與 entity 配對）。
+# 只有非貪婪配對能表達「`a` 與 `b` 是兩個 span」。
+_CODE_SPAN = re.compile(r"`[^`]*`")
+
 
 def escape_md(text) -> str:
     """轉義 legacy Markdown 的特殊字元，**只用在動態內容**上（2026-11-09）。
@@ -35,15 +39,35 @@ def escape_md(text) -> str:
 def md_ok(text) -> bool:
     """粗檢 legacy Markdown 標記是否成對（成對才不會被 Telegram 判為 entity 解析錯誤）。
 
-    規則：`*`／`_`／`` ` `` 的未轉義出現次數必須是偶數，`[` 與 `]` 數量必須相等。
+    規則（**已轉義的字元與 code span 內的字元都不算**）：`*`／`_`／`` ` `` 出現次數必須是偶數；
+    中括號則是「每個 `[` 都要有後續的 `]`」（多出來的 `]` 不影響，落單的 `[` 才 400）。
     這不是完整的 Markdown 解析器——只用來**在送出前發現明顯的落單標記**，
     命中就別浪費一次 API 呼叫與 400 往返，直接發純文字並印出肇因。
+
+    2026-12-01（v1.1.55）：兩個實測修正（`chat_id=0` 觀察 Telegram 的解析結果，不會真的送出）。
+
+    ① **反引號包住的內容先整段剔除再數**。Telegram 把 code span 內的字元當字面
+       （實測 `` `keep_wait` `` 不會 400），舊版把整串一起數奇偶 ⇒ `` `VM_pick` ``／`` `VM_sync_env` ``
+       這類底線會和正文的落單 `_`「湊成偶數」，閘門放行、Telegram 照樣 400。
+       實例（2026-12-01 自動選股通知）：正文 `keep_wait` 落單 1 個、code span 內 3 個
+       ⇒ 合計 4＝偶數 ⇒ 放行 ⇒ 400 降級。
+    ② **中括號改用掃描**：只有落單的 `[` 會 400（`]` 多出來 Telegram 不理；`['2207']`、
+       `[1]` 沒有 url 也照收）。所以「`[` 與 `]` 數量相等」是錯的門檻——
+       `escape_md()` 會把 `[` 轉義掉而留下 `]`（`\\['2207']`），數量永遠不相等。
+       改成「每個未轉義的 `[` 都要有後續的 `]`」，多餘的 `]` 不算錯。
     """
     s = "" if text is None else str(text)
-    unescaped = re.sub(r"\\[_*`\[\]]", "", s)   # 先去掉已轉義的（`\_`、`\*` …）
-    if any(unescaped.count(ch) % 2 for ch in ("*", "_", "`")):
+    s = re.sub(r"\\[_*`\[\]]", "x", s)   # 已轉義的字元換成中性字元（不參與配對、也不再是中括號）
+    s = _CODE_SPAN.sub("", s)            # 再剔除 code span
+    if any(s.count(ch) % 2 for ch in ("*", "_", "`")):
         return False
-    return unescaped.count("[") == unescaped.count("]")
+    depth = 0
+    for ch in s:
+        if ch == "[":
+            depth += 1
+        elif ch == "]" and depth > 0:
+            depth -= 1
+    return depth == 0
 
 
 def send_telegram_message(message: str):

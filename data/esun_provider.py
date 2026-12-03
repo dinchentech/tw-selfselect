@@ -44,6 +44,18 @@ _DEFAULT_INI = "esun_sdk/config.simulation.ini"
 # E.Sun SDK 偶發無限阻塞凍結主程式，下單等待上限秒（可被 ESUN_PLACE_ORDER_TIMEOUT 覆寫）
 PLACE_ORDER_TIMEOUT = int(os.getenv("ESUN_PLACE_ORDER_TIMEOUT", "30"))
 
+# 取消未成交餘量的等待上限（2026-12-03，v1.1.57）。比下單短：取消只是撤單，
+# 而且要擠在 13:25–13:30 的窗口內（取消＋重送兩步都算在這個窗口裡）。
+CANCEL_TIMEOUT = int(os.getenv("CANCEL_TIMEOUT_SEC", "10"))
+
+
+def _as_int(v, default: int = 0) -> int:
+    """把券商回傳的「可能是字串的數字」轉成 int（壞值回 default）。"""
+    try:
+        return int(float(str(v).replace(",", "").strip()))
+    except (TypeError, ValueError):
+        return default
+
 # E.Sun 編譯核心（_trade_core.abi3.so）在 ESUN_DEBUG=true 時會自己印出原始回應；
 # 那行錯誤訊息本身就是這樣寫的：「A00002: response parse Error, use env variable
 # "ESUN_DEBUG=true" in command line to see what happened」。
@@ -542,12 +554,16 @@ class EsunProvider:
 
     # ── order execution interface ────────────────────────────────
 
-    def place_order(self, symbol: str, action: str, quantity: int):
+    def place_order(self, symbol: str, action: str, quantity: int, price: float = None):
         """下單（限價），依股數自動選擇盤中零股或整股
 
         ⚠️ SDK 呼叫可能無限阻塞（曾造成交易主執行緒凍結數小時），
         故包在 daemon thread 中執行，超過 PLACE_ORDER_TIMEOUT 秒即放棄，
         回傳 {"error": ...} 讓呼叫方 rollback，主程式保持運作。
+
+        `price`（2026-12-03，v1.1.57）：`None` ＝ 現行行為（送單前自己再取一次現價當限價）；
+        顯式給值時就用它送單（給「取消後用可成交價重送」用）。不論哪一種，都會把真正
+        送出的價格放在 `sent_price` 回報給上層記帳。
         """
         if self._trade_sdk is None:
             print("❌ E.Sun trade SDK not available – login failed earlier")
@@ -555,22 +571,28 @@ class EsunProvider:
 
         result_holder = {}
 
-        def _do_place(sym, act, qty):
+        def _do_place(sym, act, qty, forced_price=None):
             try:
                 buy_sell = Action.Buy if act.upper() == "BUY" else Action.Sell
-                price = self.get_current_price(sym)
+                price = 0.0
+                try:
+                    price = float(forced_price) if forced_price is not None else 0.0
+                except (TypeError, ValueError):
+                    price = 0.0
                 if price <= 0:
-                    # 取不到報價也可能是 session（行情 token）失效 → 先重登再試一次，
-                    # 否則會直接 return，把下面的「失敗重登重試」整段繞過。
-                    print(f"⚠️ {sym} 取不到報價 → 強制重登後重試一次")
-                    try:
-                        self.force_relogin()
-                    except Exception as _re:
-                        print(f"⚠️ 強制重登失敗: {_re}")
                     price = self.get_current_price(sym)
-                if price <= 0:
-                    result_holder["error"] = "cannot get current price"
-                    return
+                    if price <= 0:
+                        # 取不到報價也可能是 session（行情 token）失效 → 先重登再試一次，
+                        # 否則會直接 return，把下面的「失敗重登重試」整段繞過。
+                        print(f"⚠️ {sym} 取不到報價 → 強制重登後重試一次")
+                        try:
+                            self.force_relogin()
+                        except Exception as _re:
+                            print(f"⚠️ 強制重登失敗: {_re}")
+                        price = self.get_current_price(sym)
+                    if price <= 0:
+                        result_holder["error"] = "cannot get current price"
+                        return
                 # 實際送單價（2026-10-19）：這裡的 price 是「送單前重新取的現價」，
                 # 常與上層的決策價（選股日收盤／上一根K）不同 —— 6505 當天決策價 123.0、
                 # 實際送單 123.50。帶回上層才能記到與券商一致的成本。
@@ -656,7 +678,7 @@ class EsunProvider:
                 print(f"❌ E.Sun 下單失敗: {e}")
                 result_holder["error"] = str(e)
 
-        t = threading.Thread(target=_do_place, args=(symbol, action, quantity), daemon=True)
+        t = threading.Thread(target=_do_place, args=(symbol, action, quantity, price), daemon=True)
         t.start()
         t.join(timeout=PLACE_ORDER_TIMEOUT)
         if t.is_alive():
@@ -684,6 +706,130 @@ class EsunProvider:
         if px_sent is not None:
             out["sent_price"] = px_sent
         return out
+
+    # ── 取消未成交餘量（2026-12-03，v1.1.57；v1.1.59 修正真實 payload 形狀）──────────
+    def order_results(self):
+        """今日委託明細（唯讀）。失敗回 `[]`（不拋例外）。
+
+        這是 `cancel_order()` 需要的**正規 payload 形狀**（2026-12-03 實測）：
+        `{"ord_no","work_date","ord_date","stock_no","buy_sell","ap_code","price_flag","trade",
+          "od_price","org_qty"(張),"org_qty_share"(股),"mat_qty_share","cel_qty_share","celable",…}`
+        `celable == "1"` 表示還可取消；取消成功後會變 `"2"`、`cel_qty_share` 會加上被撤的股數。
+        """
+        try:
+            rows = self._trade_sdk.get_order_results() if self._trade_sdk else []
+        except BaseException as e:
+            print(f"⚠️ E.Sun 委託明細查詢失敗：{type(e).__name__}: {e}")
+            return []
+        return [r for r in (rows or []) if isinstance(r, dict)]
+
+    def _find_order_row(self, symbol: str = "", ord_no: str = "", only_cancelable: bool = True) -> dict:
+        """在今日委託明細裡找那一筆。
+
+        有 `ord_no` ⇒ 精確比對（唯一可信的識別）；`only_cancelable=True` 時還要求 `celable == "1"`
+        （已經不可取消的單不再送撤單請求，直接當「取消未確認」）。
+        沒有 `ord_no` ⇒ 只在「同代號且可取消的委託**剛好一張**」時才用（避免撤錯別人的單）。
+        """
+        rows = self.order_results()
+        if ord_no:
+            for row in rows:
+                if str(row.get("ord_no") or "") != str(ord_no):
+                    continue
+                if only_cancelable and str(row.get("celable") or "1") != "1":
+                    continue
+                return row
+            return None
+        cand = [r for r in rows
+                if str(r.get("stock_no") or "").strip() == str(symbol).strip()
+                and (not only_cancelable or str(r.get("celable") or "1") == "1")]
+        return cand[0] if len(cand) == 1 else None
+
+    def cancel_remaining(self, symbol: str, order_ret, expect_remaining: int = 0) -> dict:
+        """取消某筆委託的**未成交餘量**（＝把這張單剩下的部分撤掉）。
+
+        回傳 `{"ok": True, "raw": …, "order": …}` 或 `{"ok": False, "reason": …}`。
+        **`ok=False` 的語意是「不能確定這張單還在不在」，呼叫端一律不得重送**
+        （真錢上重送 = 賣超違約）。
+
+        為什麼一定要有這個（2026-12-02 事故）：2603 送 772 股零股賣單只成 1 股，
+        其餘掛在當時市價上方的限價單**留在市場上**；帳本當天已把沒成交的 771 股加回，
+        那張活單若之後成交，帳本與券商就再次分岔（而且要靠事後補帳才發現）。
+
+        ⚠️ 三個實測結論（2026-12-03 在模擬帳上真的撤掉一張 1 股委託，`ret_code=000000`）：
+
+        1. **`place_order()` 的回報不能直接拿來撤單**：它只有
+           `{ord_date, ord_time, ord_type, ord_no, ret_code, ret_msg, work_date, sent_qty, sent_price}`
+           ——**沒有 `ap_code`／`stock_no`**，而 `cancel_order()` 內部會 `order_result["ap_code"]`
+           ⇒ 直接傳會讓 pyo3 核心 panic（`KeyError`）。
+        2. **正確做法是「查今日委託明細，再撤那一列」**（本方法現在就是這樣做）：
+           `get_order_results()` 的列含 `ord_no`／`work_date`／`ap_code`／`stock_no`／`org_qty`(
+           張)／`org_qty_share`(股)…，正是核心要的形狀。
+        3. **欄位名是 `ord_no`，不是 `order_no`**（v1.1.57 就是因為找 `order_no` 而永遠回
+           `no_order_id`）。這裡兩個都接受，舊形狀不會壞。
+        4. `cancel_order(order_result)` **不帶參數 = 取消全部剩下的量**；帶 `cel_qty`／`cel_qty_share`
+           的語意是「改完之後**保留**多少」（而且零股會被 `recover_order_result()` ×1000）
+           ⇒ 一律用不帶參數的形式。
+        5. 撤單成功要**驗回應**：`ret_code == "000000"`，且事後該單應變成 `celable != "1"`。
+           `pyo3_runtime.PanicException` **不是 `Exception` 子類**，沒接 `BaseException` 會把
+           panic 誤判成成功（v1.1.58 修的）。
+
+        `expect_remaining` 只用在日誌與回報（我們「預期」還有多少股沒成交），不影響呼叫方式。
+        """
+        if self._trade_sdk is None:
+            print("❌ E.Sun trade SDK not available – cannot cancel")
+            return {"ok": False, "reason": "trade SDK not available"}
+        if not isinstance(order_ret, dict):
+            return {"ok": False, "reason": "no_order_result（下單沒有回報 dict，無法取消）"}
+        ord_no = str(order_ret.get("ord_no") or order_ret.get("order_no") or "").strip()
+
+        row = self._find_order_row(symbol, ord_no)
+        if row is None:
+            return {"ok": False,
+                    "reason": (f"找不到可取消的委託（委託明細沒有 ord_no={ord_no or '—'}"
+                               f"／該單已不可取消 celable≠1）⇒ 不重送")}
+
+        holder = {}
+
+        def _do():
+            try:
+                holder["raw"] = self._trade_sdk.cancel_order(row)
+            except BaseException as e:
+                # ⚠️ **必須接 BaseException**：玉山編譯核心（pyo3）出錯時丟的是
+                #    `pyo3_runtime.PanicException`，它**不是 `Exception` 的子類**
+                #    （2026-12-02 探針實測：payload 缺 `work_date` ⇒ core panic）。
+                #    只寫 `except Exception` 會讓執行緒直接死掉、`raw` 留空，
+                #    而呼叫端會把「沒有錯誤」誤判成「取消成功」⇒ 接著重送 ⇒ 真錢賣超。
+                holder["error"] = f"{type(e).__name__}: {e}"
+
+        t = threading.Thread(target=_do, daemon=True)
+        t.start()
+        t.join(timeout=CANCEL_TIMEOUT)
+        if t.is_alive():
+            print(f"⚠️ E.Sun 取消逾 {CANCEL_TIMEOUT} 秒無回應（{symbol}），視為取消未確認")
+            return {"ok": False, "reason": f"cancel timeout ({CANCEL_TIMEOUT}s)"}
+        if "error" in holder:
+            print(f"⚠️ E.Sun 取消失敗（{symbol}）：{holder['error']}")
+            return {"ok": False, "reason": holder["error"]}
+        raw = holder.get("raw")
+        if not isinstance(raw, dict) or not raw:
+            # 沒有回應內容 ≠ 成功。寧可當「取消未確認」（呼叫端就不重送），也不要猜。
+            print(f"⚠️ E.Sun 取消回應為空（{symbol}）⇒ 視為取消未確認")
+            return {"ok": False, "reason": "取消回應為空（不視為成功）"}
+        rc = str(raw.get("ret_code") or "").strip()
+        if rc and rc != "000000":
+            return {"ok": False,
+                    "reason": f"券商回報撤單失敗（ret_code={rc} {raw.get('ret_msg') or ''}）"}
+        # 事後確認：該單應該已經不能取消（celable 由 1 變成 2）或已標記撤銷量
+        after = self._find_order_row(symbol, ord_no, only_cancelable=False) or {}
+        if after and str(after.get("celable") or "1") == "1" \
+                and not int(_as_int(after.get("cel_qty_share"))):
+            return {"ok": False,
+                    "reason": "撤單後該委託仍為可取消（celable=1）⇒ 視為未確認，不重送"}
+        cancelled = int(_as_int(after.get("cel_qty_share"))) if after else int(expect_remaining or 0)
+        print(f"🧾 E.Sun 已取消 {symbol} 的未成交餘量（ord_no={ord_no or '—'}，"
+              f"撤 {cancelled or expect_remaining} 股，券商確認 ret_code={rc or '—'}）")
+        return {"ok": True, "raw": raw, "order": after,
+                "cancelled": cancelled, "expected_remaining": int(expect_remaining or 0)}
 
     # ── 唯讀對帳查詢（2026-09-23；`cairn/environment-scope.md` 要求真錢上線前用券商庫存對帳）──
     def query_inventories(self):
