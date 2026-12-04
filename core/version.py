@@ -9,11 +9,10 @@
 
 ## 版本沿革
 
-> **線上部署狀態（2026-12-03 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.58**
-> （banner `build 2026-12-02 23:43:57／指紋 38033cd2`，2026-12-02 23:50 由使用者手動部署）。
-> **v1.1.59 待部署**：撤單改成「查 `get_order_results()` 那一列再撤」——
-> v1.1.57／58 因為欄位名找錯（`order_no` vs 玉山實際的 `ord_no`）＋把 `place_order` 的回報當 payload
-> （缺 `ap_code`）而**永遠撤不了單**，等於功能沒生效。`deploy_source.sh` 一律由使用者手動執行。
+> **線上部署狀態（2026-12-04 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.59**
+> （banner `build 2026-12-03 10:33:07／指紋 ede0ee72`，2026-12-03 10:52 由使用者手動部署）。
+> **v1.1.60 待部署**：券商回報延遲的重查（成交回報與委託明細都會晚幾秒）。
+> `deploy_source.sh` 一律由使用者手動執行。
 > ⚠️ `.env` **不隨部署同步**（`deploy_source.sh` 會保留 VM 上既有的 `.env`）⇒ A/C 閘門預設就開，
 > 不需要加任何設定；要關閉才需要在 VM 的 `.env` 加 `PARK_MARKET_FILTER=false` 並重啟容器。
 
@@ -25,6 +24,16 @@
   依使用者裁定「**非程式本身的變更不要動版號**」**撤回**，程式版本回到 `1.1.3`。
   教材／文件／`.env`／cache／報告 JSON 的變更一律不升版號；只有 `core/`、`scripts/`、`strategies/`、`data/`、`utils/`、
   `selfselect_trader.py` 這類執行期程式的修改才 +1。
+- `1.1.60`（2026-12-04）**券商回報延遲的重查**（`core/live_utils.py`、`data/esun_provider.py`）。
+  12/03 撤單路徑第一次實戰：2603 送 771 股零股賣單，下單後幾秒內 `resolve_fill()` 回 `None`
+  ⇒ 企圖撤單，但 `get_order_results()` 也還沒那筆 ⇒ 判「取消未確認」、記一筆待對帳；
+  下一圈對帳才看到**全額成交 771 股**（`inventories qty_sm=771`、收盤對帳「調整 0 筆」）。
+  結果正確（沒重送、帳本乾淨），但白繞一圈。修法：① `settle_unfilled_sell()` 在判定「成交不足」前先
+  `recheck_fill()`（重查 `SELL_FILL_RECHECK_TRIES`=3 次、每次間隔 1.5 秒）⇒ 今天這筆重查一次就會直接看到成交，
+  連撤單都不必嘗試；② `cancel_remaining()` 在委託明細找不到那筆時，等 `CANCEL_LOOKUP_RETRY_SEC`=1.5 秒再查一次，
+  仍找不到才放棄；「找到了但 `celable≠1`」另外回報成「已不可取消（多半已成交）」，訊息不再混在一起。
+  最壞多花約 4.5 秒，仍在 13:25–13:30 的 5 分鐘窗口內；旋鈕設 0 ＝回到 v1.1.59 行為。
+  測試：`test/test_exit_cancel_resend.py` 29 支（新增「重查看見成交就不撤單」「明細延遲重查一次」）。
 - `1.1.59`（2026-12-03）**撤單真的能用了**：改用「查今日委託明細那一列」再撤（`data/esun_provider.py`）。
   盤中在模擬帳實測，抓到 v1.1.57／58 兩個讓撤單**永遠失敗**的原因：
   ① 欄位名是 **`ord_no`**，不是 `order_no`（舊碼 grep `order_no` ⇒ 永遠回 `no_order_id`）；
@@ -600,7 +609,7 @@ import hashlib
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.59"
+APP_VERSION = "1.1.60"
 
 # ── 建置標記 ─────────────────────────────────────────────────────────────
 # ⚠️ 這裡**不是**「程式啟動時間」。原本 banner 用 `datetime.now()` 當 BUILD_DATE，

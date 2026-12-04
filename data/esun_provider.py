@@ -48,6 +48,10 @@ PLACE_ORDER_TIMEOUT = int(os.getenv("ESUN_PLACE_ORDER_TIMEOUT", "30"))
 # 而且要擠在 13:25–13:30 的窗口內（取消＋重送兩步都算在這個窗口裡）。
 CANCEL_TIMEOUT = int(os.getenv("CANCEL_TIMEOUT_SEC", "10"))
 
+# 委託明細（`get_order_results()`）晚幾秒才出現 ⇒ 找不到可取消的那筆時，先等這麼久再查一次
+# （2026-12-03 實戰：下單後立刻查不到 ⇒ 被判「取消未確認」）。0＝不重查。
+CANCEL_LOOKUP_RETRY_SEC = float(os.getenv("CANCEL_LOOKUP_RETRY_SEC", "1.5"))
+
 
 def _as_int(v, default: int = 0) -> int:
     """把券商回傳的「可能是字串的數字」轉成 int（壞值回 default）。"""
@@ -783,7 +787,17 @@ class EsunProvider:
         ord_no = str(order_ret.get("ord_no") or order_ret.get("order_no") or "").strip()
 
         row = self._find_order_row(symbol, ord_no)
+        if row is None and CANCEL_LOOKUP_RETRY_SEC > 0:
+            # 2026-12-04（v1.1.60）：委託明細會晚幾秒才出現（12/03 實戰：下單後立刻查不到那筆
+            # ⇒ 被判「取消未確認」、白記一筆待對帳）。先等一下再查一次，多數情況就找得到。
+            time.sleep(CANCEL_LOOKUP_RETRY_SEC)
+            row = self._find_order_row(symbol, ord_no)
         if row is None:
+            exists = self._find_order_row(symbol, ord_no, only_cancelable=False)
+            if exists:
+                return {"ok": False,
+                        "reason": (f"該委託（ord_no={ord_no or '—'}）已不可取消"
+                                   f"（celable={exists.get('celable')}，多半已成交）⇒ 不重送")}
             return {"ok": False,
                     "reason": (f"找不到可取消的委託（委託明細沒有 ord_no={ord_no or '—'}"
                                f"／該單已不可取消 celable≠1）⇒ 不重送")}

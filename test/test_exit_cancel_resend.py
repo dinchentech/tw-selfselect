@@ -26,9 +26,12 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from core import live_utils as lu            # noqa: E402
+from data import esun_provider as ep         # noqa: E402
 from data.esun_provider import EsunProvider  # noqa: E402
 
-_ENV = {"SELL_CANCEL_UNFILLED": "1", "SELL_RESEND_SLIP_PCT": "0.3", "SELL_RESEND_MAX": "1"}
+# 測試一律關掉「等券商回報」的 sleep（時間敏感的路徑另外用 mock 注入短延遲）
+_ENV = {"SELL_CANCEL_UNFILLED": "1", "SELL_RESEND_SLIP_PCT": "0.3", "SELL_RESEND_MAX": "1",
+        "SELL_FILL_RECHECK_TRIES": "0", "SELL_FILL_RECHECK_SEC": "0"}
 
 
 class FakeBroker:
@@ -76,8 +79,12 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.env = mock.patch.dict(os.environ, _ENV)
         self.env.start()
+        # 委託明細延遲重查：預設關掉（避免每個測試都睡 1.5 秒），要測的個案自己開
+        self.lookup = mock.patch.object(ep, "CANCEL_LOOKUP_RETRY_SEC", 0)
+        self.lookup.start()
 
     def tearDown(self):
+        self.lookup.stop()
         self.env.stop()
 
 
@@ -202,6 +209,31 @@ class TestSettleUnfilledSell(Base):
         self.assertEqual(b.places[0]["price"], None)
 
 
+class TestFillRecheck(Base):
+    """2026-12-04（v1.1.60）：券商成交回報有延遲 ⇒ 先短重查再決定要不要撤單。
+
+    12/03 實戰：2603 送 771 股零股賣單，下單幾秒內查不到成交 ⇒ 企圖撤單、明細也還沒那筆
+    ⇒ 記了一筆待對帳；下一圈才看到全額成交。多等幾秒就不必繞這一圈。
+    """
+
+    def test_recheck_sees_fill_and_skips_cancel(self):
+        b = FakeBroker(price=270.0, fills=[771])     # 重查時已看得到 771 股成交
+        with mock.patch.dict(os.environ, {"SELL_FILL_RECHECK_TRIES": "2",
+                                          "SELL_FILL_RECHECK_SEC": "0"}):
+            res = lu.settle_unfilled_sell(b, "2603", 771, None, {"ord_no": "Z0059"}, price=270.0)
+        self.assertEqual(res["filled"], 771)
+        self.assertFalse(res["cancelled"], "已足額成交就不必撤單")
+        self.assertEqual(b.cancel_calls, [])
+        self.assertEqual(res["pending_shares"], 0)
+        self.assertTrue(any("成交回報延遲" in n for n in res["notes"]))
+
+    def test_recheck_disabled_keeps_old_flow(self):
+        b = FakeBroker(price=270.0, fills=[])
+        res = lu.settle_unfilled_sell(b, "2603", 771, None, {"ord_no": "Z0059"}, price=270.0)
+        self.assertIsNone(res["filled"])
+        self.assertEqual(res["pending_shares"], 771)
+
+
 class TestProviderCancelRemaining(Base):
     """2026-12-03 在模擬帳上實測到的真實形狀（照抄，不要自己發明欄位名）。
 
@@ -270,7 +302,7 @@ class TestProviderCancelRemaining(Base):
         p, calls, _ = self._provider(rows=[{**self.ORDER_ROW, "celable": "2"}])
         res = p.cancel_remaining("0050", {"ord_no": "Z0040"}, 1)
         self.assertFalse(res["ok"])
-        self.assertIn("找不到可取消", res["reason"])
+        self.assertIn("已不可取消", res["reason"])   # 明細有這筆但 celable=2 ⇒ 多半已成交
         self.assertEqual(calls["cancel"], [])
 
     def test_ambiguous_symbol_without_ord_no_is_not_guessed(self):
@@ -320,6 +352,29 @@ class TestProviderCancelRemaining(Base):
         res = p.cancel_remaining("0050", {"ord_no": "Z0040"}, 1)
         self.assertFalse(res["ok"])
         self.assertIn("仍為可取消", res["reason"])
+
+    def test_order_list_lag_is_retried_once(self):
+        """委託明細晚幾秒才出現 ⇒ 等一下子再查一次就找得到（12/03 的實際形狀）。"""
+        p = EsunProvider.__new__(EsunProvider)
+        state = {"rows": [], "lookups": 0}
+
+        class _Sdk:
+            def get_order_results(self):
+                state["lookups"] += 1
+                if not state["rows"] and state["lookups"] >= 2:   # 第一次查是空的，第二次才出現
+                    state["rows"] = [dict(TestProviderCancelRemaining.ORDER_ROW)]
+                return state["rows"]
+
+            def cancel_order(self, row):
+                for r in state["rows"]:
+                    r["celable"] = "2"
+                    r["cel_qty_share"] = r.get("org_qty_share", 0)
+                return {"ret_code": "000000", "ret_msg": ""}
+        p._trade_sdk = _Sdk()
+        with mock.patch.object(ep, "CANCEL_LOOKUP_RETRY_SEC", 0.01):
+            res = p.cancel_remaining("0050", {"ord_no": "Z0040"}, 1)
+        self.assertTrue(res["ok"], res)
+        self.assertGreaterEqual(state["lookups"], 2)
 
     def test_lookup_failure_degrades_to_not_cancelled(self):
         p, calls, _ = self._provider(lookup_exc=RuntimeError("api down"))

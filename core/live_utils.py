@@ -1,5 +1,6 @@
 """Live trader 公用函式（市場時間、輔助工具）"""
 import os
+import time as _time      # `time` 這個名字已被 `datetime.time` 用掉（MARKET_OPEN 等）
 
 from datetime import datetime, timedelta, time
 import pytz
@@ -441,6 +442,46 @@ def _sell_filled_total(broker, symbol, requested=None):
     return inventory_sold_qty(broker, symbol)
 
 
+def _env_int(name, default):
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name, default):
+    try:
+        return float(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def recheck_fill(broker, symbol, filled, requested):
+    """成交回報有延遲 ⇒ 短時間內多查幾次再判定「成交不足」。
+
+    為什麼需要（2026-12-03 實戰第一次）：2603 送 771 股零股賣單，下單後幾秒內 `resolve_fill()`
+    回 `None`（券商成交回報還沒更新）⇒ 程式嘗試撤單，但**委託明細也還沒出現那筆**
+    ⇒ 判「取消未確認」→ 記一筆待對帳；下一圈才看到「全額成交 771 股」。
+    結果正確（沒重送），但白繞一圈。多等幾秒直接看到成交，連撤單都不必嘗試。
+
+    旋鈕：`SELL_FILL_RECHECK_TRIES`（預設 3 次）、`SELL_FILL_RECHECK_SEC`（預設 1.5 秒）⇒
+    最壞多花約 4.5 秒，仍在 13:25–13:30 的 5 分鐘窗口內。設 0 次＝回到舊行為。
+    """
+    req = int(requested or 0)
+    best = None if filled is None else int(filled)
+    tries = max(0, int(_env_int("SELL_FILL_RECHECK_TRIES", 3)))
+    delay = max(0.0, float(_env_float("SELL_FILL_RECHECK_SEC", 1.5)))
+    for _i in range(tries):
+        if best is not None and best >= req:
+            break
+        if delay:
+            _time.sleep(delay)
+        v = _sell_filled_total(broker, symbol, req)
+        if v is not None:
+            best = max(best or 0, int(v))
+    return best
+
+
 def settle_unfilled_sell(broker, symbol, requested, filled, order_ret, price=None,
                          label="賣出", window_open=True, notify_fn=None):
     """賣單成交不足時的收尾：**取消未成交餘量 →（確認取消後）用可成交價重送一次**。
@@ -466,7 +507,16 @@ def settle_unfilled_sell(broker, symbol, requested, filled, order_ret, price=Non
            "order_ret": order_ret, "notes": []}
     if req <= 0:
         return out
+    # 2026-12-04（v1.1.60）：券商成交回報有延遲（12/03 實戰：下單幾秒內查不到成交 ⇒ 企圖撤單，
+    #   但委託明細也還沒那筆 ⇒ 白繞一圈記了待對帳）。先短重查幾次再決定要不要撤單。
+    if got is None or got < req:
+        _got2 = recheck_fill(broker, symbol, got, req)
+        if _got2 is not None and (got is None or _got2 > got):
+            out["notes"].append(f"🧾 {symbol} 成交回報延遲：重查後 {_got2}/{req} 股")
+            got = _got2
+            out["filled"] = got
     if got is not None and got >= req:
+        out["filled"] = got
         return out                                   # 已足額成交：不動用取消
     if not _sell_cancel_enabled():
         if got is None:
