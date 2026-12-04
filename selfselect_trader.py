@@ -1953,7 +1953,7 @@ def main():
             except Exception:
               _pbq = None
             _prc = _pchk(int(_pst.get('shares') or 0), _precs, broker_shares=_pbq,
-                         traded_today=_ptod(_precs, today_str, _psym2))
+                         traded_today=_ptod(_precs, today_str, _psym2), today=today_str)
             _report_state['park_recon'] = today_str      # 每天只做一次（不論結果）
             save_json(_report_state, REPORT_STATE_PATH)
             if _prc['status'] in ('ledger_mismatch', 'broker_mismatch'):

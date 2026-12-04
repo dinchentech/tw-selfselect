@@ -9,9 +9,9 @@
 
 ## 版本沿革
 
-> **線上部署狀態（2026-12-04 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.59**
-> （banner `build 2026-12-03 10:33:07／指紋 ede0ee72`，2026-12-03 10:52 由使用者手動部署）。
-> **v1.1.60 待部署**：券商回報延遲的重查（成交回報與委託明細都會晚幾秒）。
+> **線上部署狀態（2026-12-04 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.60**
+> （banner `build 2026-12-04 13:08:06／指紋 170a9a32`，2026-12-04 20:11 由使用者手動部署）。
+> **v1.1.61 待部署**：停泊對帳的同日誤報修正（庫存只含「當日未交割」那段）。
 > `deploy_source.sh` 一律由使用者手動執行。
 > ⚠️ `.env` **不隨部署同步**（`deploy_source.sh` 會保留 VM 上既有的 `.env`）⇒ A/C 閘門預設就開，
 > 不需要加任何設定；要關閉才需要在 VM 的 `.env` 加 `PARK_MARKET_FILTER=false` 並重啟容器。
@@ -24,6 +24,18 @@
   依使用者裁定「**非程式本身的變更不要動版號**」**撤回**，程式版本回到 `1.1.3`。
   教材／文件／`.env`／cache／報告 JSON 的變更一律不升版號；只有 `core/`、`scripts/`、`strategies/`、`data/`、`utils/`、
   `selfselect_trader.py` 這類執行期程式的修改才 +1。
+- `1.1.61`（2026-12-04）**停泊對帳的同日誤報修正**（`core/park_asset.py`＋`selfselect_trader.py`）。
+  12/04 實況：B 閘門延後一天後，13:25 停泊買進 0050 **2,000 股 @96.45**（整股對齊 2,068→2,000，全額成交，
+  `transactions qty=2000`、`inventories qty_bm=2000`），帳本 780+2,000=**2,780 股**。
+  13:45 停泊對帳卻發了 `broker_mismatch` TG 告警：「帳本 2,780 ≠ 券商庫存 2,000（差 +780）」——
+  **這是誤報**：`get_inventories()` 只回**當日未交割**部位，780 股舊部位根本不在回傳裡，
+  而舊邏輯「當日有成交 ⇒ 庫存可信」把 API 限制當成證據。
+  修法：`check_position()` 多收 `today`，用新增的 `today_net_shares()` 算出當日停泊淨量；
+  差額若剛好等於「庫存只看得到今天」（`broker ∈ {淨量, |淨量|, max(0, 淨量)}`）⇒ 降級成
+  `broker_unverified`（只寫 log、不告警，訊息寫明「當日成交淨額 N 股 ⇒ 庫存只列當日未交割那一段」）；
+  差額解釋不了 ⇒ 仍 `broker_mismatch` 告警（真正的缺口不能被這條規則吃掉）。
+  沒傳 `today` 時維持舊語意（呼叫端忘了傳不會靜默放行）。測試 `test/test_park_reconcile.py` 23 支
+  （+6：同日買／同日賣的庫存口徑、解釋不了的差額仍告警、沒傳 today 的舊行為、`today_net_shares` 正負號）。
 - `1.1.60`（2026-12-04）**券商回報延遲的重查**（`core/live_utils.py`、`data/esun_provider.py`）。
   12/03 撤單路徑第一次實戰：2603 送 771 股零股賣單，下單後幾秒內 `resolve_fill()` 回 `None`
   ⇒ 企圖撤單，但 `get_order_results()` 也還沒那筆 ⇒ 判「取消未確認」、記一筆待對帳；
@@ -609,7 +621,7 @@ import hashlib
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.60"
+APP_VERSION = "1.1.61"
 
 # ── 建置標記 ─────────────────────────────────────────────────────────────
 # ⚠️ 這裡**不是**「程式啟動時間」。原本 banner 用 `datetime.now()` 當 BUILD_DATE，

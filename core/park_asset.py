@@ -628,7 +628,42 @@ def traded_on(records, date_str: str, symbol: str = "") -> bool:
     return False
 
 
-def check_position(book_shares, records, broker_shares=None, traded_today: bool = False) -> dict:
+def today_net_shares(records, date_str: str, symbol: str = "") -> int:
+    """該日停泊成交的**淨股數**（BUY 為正、SELL 為負；REPAIR 不計）。
+
+    為什麼需要（2026-12-04）：玉山（模擬）的 `get_inventories()` 只回**當日未交割**部位
+    ⇒ 當天買 2,000 股、舊部位還有 780 股時，庫存只會顯示 2,000（＝今天的量），
+    拿它跟帳本 2,780 比就一定「不一致」。把「今天的淨量」算出來，就能判斷那個差額
+    是不是單純「庫存只看得到今天」造成的，而不是真的少股票。
+    """
+    d = str(date_str or "")[:10]
+    if not d:
+        return 0
+    net = 0
+    for rec in records or []:
+        if not isinstance(rec, dict):
+            continue
+        act = str(rec.get("action") or "").upper()
+        if act not in ("BUY", "SELL"):
+            continue
+        if symbol and str(rec.get("symbol") or "") not in ("", str(symbol)):
+            continue
+        if str(rec.get("ts") or rec.get("date") or "")[:10] != d:
+            continue
+        qty = int(_int_or_zero(rec.get("shares")))
+        net += qty if act == "BUY" else -qty
+    return net
+
+
+def _int_or_zero(v) -> int:
+    try:
+        return int(float(str(v).replace(",", "")))
+    except (TypeError, ValueError):
+        return 0
+
+
+def check_position(book_shares, records, broker_shares=None, traded_today: bool = False,
+                   today: str = "") -> dict:
     """停泊帳三重比對：**帳本**（`park_position.json`）× **稽核檔重播** × **券商庫存**。
 
     回傳 `{"status", "note", "book", "replayed", "broker", "diff"}`，`status` 四種：
@@ -637,13 +672,17 @@ def check_position(book_shares, records, broker_shares=None, traded_today: bool 
     |---|---|---|
     | `ok` | 三者一致（或券商庫存不足以判斷但不衝突） | 不發通知 |
     | `ledger_mismatch` | 帳本 ≠ 稽核檔重播 ⇒ **我們自己的帳壞了**（人工改過、或寫檔中斷） | 發 TG 告警 |
-    | `broker_mismatch` | 帳本 ≠ 券商庫存，**且當日有停泊成交**（此時庫存可信） | 發 TG 告警 |
-    | `broker_unverified` | 帳本 ≠ 券商庫存，但當日沒有停泊成交 | 只寫 log（**不告警**，見下） |
+    | `broker_mismatch` | 帳本 ≠ 券商庫存，**且差額不是「庫存只看得到當日成交」造成的** | 發 TG 告警 |
+    | `broker_unverified` | 帳本 ≠ 券商庫存，但庫存口徑不足以判定 | 只寫 log（**不告警**，見下） |
 
-    ⚠️ 為什麼「當日沒有成交就不告警」：`get_inventories()` 只回**當日未交割**部位
+    ⚠️ 為什麼預設不告警：`get_inventories()` 只回**當日未交割**部位
     （見 `scripts/snapshot_broker.py` 的 API 限制說明），長期持有的停泊部位可能整檔不出現
-    ⇒ 那時的「券商 0 股」是 API 限制、不是真的 0；照它告警會天天誤報。
-    也就是說：這道檢查抓的是「成交當天就對不上」的 2026-11-06 型缺口。
+    ⇒ 那時的「券商 0 股」是 API 限制、不是真的 0。
+
+    ⚠️ 2026-12-04 修正（v1.1.61）：**「當日有成交 ⇒ 庫存可信」這個推論是錯的**。
+    當天買 2,000 股、舊部位 780 股時，庫存只顯示 2,000（當日未交割）⇒ 帳本 2,780 被誤判成
+    `broker_mismatch` 並發了 TG 告警。現在會先用 `today_net_shares()` 判斷差額是否剛好等於
+    「庫存只看得到今天」：傳 `today=<交易日>` 且差額可被解釋 ⇒ 降級成 `broker_unverified`。
     """
     book = int(book_shares or 0)
     rep = int(replay_shares(records))
@@ -658,13 +697,22 @@ def check_position(book_shares, records, broker_shares=None, traded_today: bool 
     elif broker is None:
         note = "券商庫存查不到（查詢失敗）⇒ 只做帳本 vs 稽核檔比對"
     elif broker != book:
-        if traded_today:
+        net_today = today_net_shares(records, today) if (traded_today and today) else None
+        explained = (net_today is not None and net_today != 0
+                     and broker in (net_today, abs(net_today), max(0, net_today)))
+        if traded_today and not explained:
             status = "broker_mismatch"
             note = (f"帳本 {book:,} 股 ≠ 券商庫存 {broker:,} 股（差 {book - broker:+,} 股）"
-                    f"；當日有停泊成交 ⇒ 庫存可信，帳本需人工修正（本檢查不會自動改）")
+                    f"；當日有停泊成交且差額無法用「庫存只含當日」解釋 ⇒ 帳本需人工修正"
+                    f"（本檢查不會自動改）")
         else:
             status = "broker_unverified"
-            note = (f"帳本 {book:,} 股 ≠ 券商庫存 {broker:,} 股，但當日沒有停泊成交"
-                    f"（庫存 API 只回當日未交割部位）⇒ 不足以判定，僅記錄")
+            if explained:
+                note = (f"帳本 {book:,} 股 ≠ 券商庫存 {broker:,} 股（差 {book - broker:+,} 股），"
+                        f"但當日成交淨額 {net_today:+,} 股 ⇒ 庫存只列出「當日未交割」那一段，"
+                        f"舊部位不在 API 回傳裡。不足以判定，僅記錄")
+            else:
+                note = (f"帳本 {book:,} 股 ≠ 券商庫存 {broker:,} 股，但當日沒有停泊成交"
+                        f"（庫存 API 只回當日未交割部位）⇒ 不足以判定，僅記錄")
     return {"status": status, "note": note, "book": book, "replayed": rep,
             "broker": broker, "diff": diff}

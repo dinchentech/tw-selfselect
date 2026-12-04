@@ -16,7 +16,7 @@
 |---|---|---|
 | `ok` | 帳本＝稽核檔重播（＝券商庫存，或券商不足以判斷但不衝突） | 不通知 |
 | `ledger_mismatch` | **帳本 ≠ 稽核檔重播** ⇒ 我們自己的帳壞了 | TG 告警 |
-| `broker_mismatch` | 帳本 ≠ 券商庫存，**且當日有停泊成交**（此時庫存可信） | TG 告警 |
+| `broker_mismatch` | 帳本 ≠ 券商庫存，**且差額不是「庫存只看得到當日成交」造成的** | TG 告警 |
 | `broker_unverified` | 帳本 ≠ 券商庫存，但當日沒成交 | 只寫 log（庫存 API 只回當日未交割 ⇒ 不足以判定） |
 """
 import inspect
@@ -27,7 +27,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from core.park_asset import check_position, replay_shares, traded_on   # noqa: E402
+from core.park_asset import (check_position, replay_shares, today_net_shares,  # noqa: E402
+                             traded_on)
 
 BUY_4122 = {"ts": "2026-11-06T13:25:58", "action": "BUY", "symbol": "0050",
             "shares": 4122, "price": 92.55}
@@ -110,6 +111,54 @@ class TestCheckPosition(unittest.TestCase):
         self.assertEqual(check_position(0, [], broker_shares=0, traded_today=False)["status"], "ok")
 
 
+class TestSameDayInventoryScope(unittest.TestCase):
+    """2026-12-04（v1.1.61）：庫存只含「當日未交割」⇒ 當天買 2,000、舊部位 780 時不能告警。
+
+    VM 實例：12/04 停泊買進 0050 2,000 股（全額成交），帳本 780+2,000=2,780，
+    13:45 的 `get_inventories()` 只回 2,000（今天的量）⇒ 舊版判 `broker_mismatch` 並發 TG 誤報。
+    """
+
+    BUY_2000_TODAY = {"ts": "2026-12-04T13:25:06", "action": "BUY", "symbol": "0050",
+                      "shares": 2000, "price": 96.45}
+    OLD_780 = {"ts": "2026-12-03T10:47:15", "action": "REPAIR", "symbol": "0050", "shares": 780}
+
+    def test_same_day_buy_scope_is_explained_not_alerted(self):
+        r = check_position(2780, [self.OLD_780, self.BUY_2000_TODAY],
+                           broker_shares=2000, traded_today=True, today="2026-12-04")
+        self.assertEqual(r["status"], "broker_unverified", r["note"])
+        self.assertIn("當日成交淨額", r["note"])
+        self.assertNotIn("需人工修正", r["note"])
+
+    def test_same_day_sell_with_zero_inventory_is_unverified(self):
+        """只有「賣」的那天，庫存列看不到持股（只有 qty_s/qty_sm）⇒ 0 股不是證據。"""
+        buy_2000_prev = dict(self.BUY_2000_TODAY, ts="2026-12-03T13:25:06")
+        sell = {"ts": "2026-12-04T13:25:06", "action": "SELL", "symbol": "0050", "shares": 1000}
+        r = check_position(1780, [self.OLD_780, buy_2000_prev, sell],
+                           broker_shares=0, traded_today=True, today="2026-12-04")
+        self.assertEqual(r["status"], "broker_unverified", r["note"])
+        self.assertIn("當日成交淨額", r["note"])
+
+    def test_unexplained_difference_still_alerts(self):
+        """差額不是「今天的量」⇒ 仍要告警（真正的缺口不能被這條規則吃掉）。"""
+        r = check_position(2780, [self.OLD_780, self.BUY_2000_TODAY],
+                           broker_shares=1000, traded_today=True, today="2026-12-04")
+        self.assertEqual(r["status"], "broker_mismatch", r["note"])
+        self.assertIn("需人工修正", r["note"])
+
+    def test_without_today_arg_keeps_old_behaviour(self):
+        """沒傳 `today` ⇒ 維持舊語意（當日有成交就當庫存可信）——呼叫端忘了傳也不會靜默放行。"""
+        r = check_position(2780, [self.OLD_780, self.BUY_2000_TODAY],
+                           broker_shares=2000, traded_today=True)
+        self.assertEqual(r["status"], "broker_mismatch")
+
+    def test_today_net_shares_signed(self):
+        self.assertEqual(today_net_shares([self.BUY_2000_TODAY], "2026-12-04"), 2000)
+        self.assertEqual(today_net_shares([self.BUY_2000_TODAY], "2026-12-05"), 0)
+        sell = {"ts": "2026-12-04T13:30:00", "action": "SELL", "symbol": "0050", "shares": 500}
+        self.assertEqual(today_net_shares([self.BUY_2000_TODAY, sell], "2026-12-04"), 1500)
+        self.assertEqual(today_net_shares([self.OLD_780], "2026-12-04"), 0, "REPAIR 不計入")
+
+
 class TestWiringAndSafety(unittest.TestCase):
     """接線與「不得自動改帳」守門。"""
 
@@ -128,6 +177,10 @@ class TestWiringAndSafety(unittest.TestCase):
         src = inspect.getsource(check_position)
         for bad in ("save_state", "write_text", "open(", "json.dump"):
             self.assertNotIn(bad, src, f"check_position() 不該寫檔（發現 {bad}）")
+
+    def test_trader_passes_today_to_check_position(self):
+        self.assertIn("today=today_str", self.main,
+                      "庫存只含當日未交割 ⇒ 必須把交易日傳給 check_position 才能判斷差額是否可解釋")
 
     def test_park_asset_exposes_helpers(self):
         for fn in ("def load_trades(", "def replay_shares(", "def traded_on(", "def check_position("):
