@@ -35,6 +35,12 @@
 
 ## 開放問題
 
+0. （2026-12-09 新增）**要不要買分K歷史，讓 10/30 分K 能當訊號週期？**
+   現況：日K訊號不動，盤中只搬了「停損判定」（v1.1.62）；換週期＝換一組未驗證的策略，
+   需要 FinMind Sponsor（NT$999/月，`TaiwanStockKBar` 1 分K 2018-12-07 起、一天一支請求）
+   ＋分K快取 ＋ walk-forward。決策前先看 `logs/intraday_buckets.jsonl` 累積的實盤證據
+   （`EXEC_MODEL=ladder` 的成交率與價差，這次只有回測近似）。詳見 `cairn/bar-timeframe.md`。
+
 1. `cairn/` 的死連結要不要進 CI（這批 7 處引用曾長期無人察覺）？若要，需排除 `cairn/Cited.md` 與 `cairn/Reference/`——它們按規範在「第一次觸發」才建立，缺席是預期行為不是漏寫。
 2. `cache/inst_momentum` 的寫入者在 repo 外或加密程式內，是否要補一份產生器或至少一份口徑文件？
 3. 教學用的 `plans/ppt/` 腳本把 `cairn/` 當示範素材，教材與知識層的同步責任歸誰？

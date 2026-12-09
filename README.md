@@ -172,6 +172,18 @@ PRESET=revenue PROFILE=default GROUPS_ONLY=normal \
   .venv/bin/python scripts/backtest_plan2_monthly_3group.py
 ```
 
+重跑「盤中執行模型」對照（2026-12-09，v1.1.62；`EXEC_MODEL=close` 是上表的口徑，
+`next_open`／`ladder` 是「訊號日收盤定案、隔日盤中成交」的近似；`STOP_INTRADAY=1` 是「停損以當日最低觸價判定」。
+⚠️ 用日K OHLC 近似，偏差偏樂觀 ⇒ 只當上界看，詳見 `core/backtest_rules.py`）：
+
+```bash
+PRESET=revenue PROFILE=default GROUPS_ONLY=normal STRAT_MODE=form \
+  IMM_OVERHEAT=1 ENTRY_OVERHEAT=1 PARK_MA200=1 BREAKOUT_CONFIRM_DAYS=2 STOP_LOSS_PCT=10 \
+  EXEC_MODEL=ladder STOP_INTRADAY=1 \
+  START=2022-01-01 END=2026-10-23 TOP_N=5 INITIAL=1000000 \
+  .venv/bin/python scripts/backtest_plan2_monthly_3group.py
+```
+
 重跑「v1.1.54 現況口徑」（多三個風控旋鈕；不停泊對照把 `IDLE_CASH_ASSET=` 留空）：
 
 ```bash
