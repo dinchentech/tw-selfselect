@@ -25,6 +25,14 @@
    「策略訊號之後、下單之前」、必須全數出場、必須穿過 PROFIT_MARGIN 的防 churn 門檻
    （那個門檻是省手續費用的，不是風控——擋住停損就等於沒有停損）。
 3. `.env.example.txt` 有說明 `STOP_LOSS_PCT`（0＝停用）⇒ 換版本身不動任何倉位。
+
+## 2026-12-09（v1.1.62）盤中版
+
+使用者裁定「日K訊號不動，但停損判定改以盤中 10/30 分鐘為一單位」之後，停損分成兩段：
+① **盤中決策**（`# ── 盤中硬停損（2026-12-09，v1.1.62）`）＝每 N 分鐘一個 bucket，
+   決策本體是 `core/live_stop.decide_stop()`（純函式，`test/test_intraday_stop.py` 有行為測試）；
+② **派送**（`# ── 實盤硬停損（2026-11-20 v1.1.44；2026-12-09 v1.1.62 盤中版）`）＝把結果套成
+   `signal=-1`／全數出場；預設 `STOP_CHECK_WINDOW=close` 時仍只在 13:25–13:30 判定（v1.1.44 行為）。
 """
 import ast
 import os
@@ -112,8 +120,15 @@ class AvgEntryCostTest(unittest.TestCase):
 class StopLossWiringTest(unittest.TestCase):
     """接線不變式（原始碼層級 —— 停損埋在 `main()` 的長迴圈裡，不容易直接呼叫）。"""
 
-    def _block(self) -> str:
-        start = SRC.index("# ── 實盤硬停損（2026-11-20，v1.1.44；說明見模組層")
+    def _intraday_block(self) -> str:
+        """盤中決策段（每 N 分鐘一個 bucket；純價格比較交給 core.live_stop）。"""
+        start = SRC.index("# ── 盤中硬停損（2026-12-09，v1.1.62）")
+        end = SRC.index("# ── 盤中每 N 分鐘的現價快照", start)
+        return SRC[start:end]
+
+    def _dispatch_block(self) -> str:
+        """派送段：把停損結果套成 signal=-1／全數出場。"""
+        start = SRC.index("# ── 實盤硬停損（2026-11-20 v1.1.44；2026-12-09 v1.1.62 盤中版）")
         end = SRC.index("if (signal != 0):", start)
         return SRC[start:end]
 
@@ -121,27 +136,40 @@ class StopLossWiringTest(unittest.TestCase):
         self.assertIn("from core.backtest_rules import stop_hit, stop_loss_env", SRC,
                       "實盤必須與回測共用同一支 stop_hit／stop_loss_env")
 
-    def test_only_in_close_order_window(self):
-        blk = self._block()
+    def test_close_mode_still_close_window_only(self):
+        """預設 `STOP_CHECK_WINDOW=close` ⇒ 行為必須與 v1.1.44 完全相同。"""
+        blk = self._dispatch_block()
         self.assertIn("_close_order_window", blk,
-                      "停損只在 13:25–13:30 收盤前窗口判定（與日K策略、回測同口徑）")
-        self.assertIn("_stop_pct > 0", blk, "0＝停用必須真的不執行")
+                      "close 模式：停損只在 13:25–13:30 收盤前窗口判定（與日K策略、回測同口徑）")
+        self.assertIn("(_stop_mode == 'close')", blk,
+                      "舊的收盤前判定只能在 close 模式執行（不可與盤中版同時跑）")
+
+    def test_intraday_mode_uses_bucket_gate(self):
+        blk = self._intraday_block()
+        self.assertIn("_stop_mode == 'intraday'", blk)
+        self.assertIn("bar_clock.bucket_due", blk, "必須每 N 分鐘一個 bucket，不能每圈重複判")
+        self.assertIn("live_stop.decide_stop", blk, "決策本體要在 core/live_stop（可單獨測試）")
+        self.assertIn("traded_today", blk, "必須把「今天已交易」餵進決策（當沖防線）")
 
     def test_before_order_dispatch_and_full_exit(self):
-        blk = self._block()
+        blk = self._dispatch_block()
         self.assertIn("signal = -1", blk)
-        self.assertIn("position_size = _held_stop", blk, "停損＝全數出場")
+        self.assertIn("position_size = int(_stop_held)", blk, "停損＝全數出場")
         # 位置：必須在派送 `if (signal != 0):` **之前**（否則覆蓋不了策略訊號）
         self.assertLess(SRC.index(blk), SRC.index("if (signal != 0):"))
+        # 盤中決策段必須在派送段之前（先判、後套）
+        self.assertLess(SRC.index(self._intraday_block()), SRC.index(blk))
 
     def test_requires_position_and_cost_basis(self):
-        blk = self._block()
-        self.assertIn("_held_stop > 0", blk, "沒持股不該觸發")
+        """沒持股／沒有成本基礎／沒有報價都不該觸發（順序由 `core/live_stop` 負責）。"""
+        blk = self._intraday_block()
         self.assertIn("avg_entry_cost(stock_alloc, symbol)", blk)
-        self.assertIn("stop_hit(px, _entry_stop, _stop_pct)", blk)
+        self.assertIn("held=_held_stop", blk)
+        self.assertIn("entry=_entry_stop", blk)
+        self.assertIn("px=_stop_px", blk)
 
     def test_notifies_once_per_symbol_per_day(self):
-        blk = self._block()
+        blk = self._intraday_block()
         self.assertIn("_stop_notified.get(symbol) != today_str", blk)
         self.assertIn("_stop_notified[symbol] = today_str", blk)
         self.assertIn("_stop_notified = {}", SRC, "去重字典必須初始化")
@@ -153,7 +181,7 @@ class StopLossWiringTest(unittest.TestCase):
         self.assertIn("(not _stop_exit)", SRC[idx:idx + 200])
 
     def test_stop_is_announced_to_telegram(self):
-        blk = self._block()
+        blk = self._intraday_block()
         self.assertIn("send_telegram_message", blk)
         self.assertIn("硬停損", blk)
 

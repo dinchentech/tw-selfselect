@@ -91,12 +91,25 @@ class TestLoopGating(unittest.TestCase):
                             f'{rel}: 迴圈需算一次收盤下單窗口旗標（單一判斷來源）')
 
     def test_daily_strategies_skipped_outside_window(self):
+        """日K策略在非下單窗口時跳過；例外只有兩個：`keep_wait` 與**已觸發的盤中停損**。
+
+        2026-12-09（v1.1.62）：使用者裁定盤中停損改「每 N 分鐘判定」⇒ 閘門多了一個
+        `_stop_fired` 例外（風控優先於口徑對齊）。這條測試因此改成檢查
+        「閘門還在」、「例外恰好只有那兩個」——**不可以**被放寬成別的條件（例如 `_stop_mode`
+        或時間字串）；新增例外時必須先改這條測試，讓放寬這件事無法靜默發生。
+        """
         for rel, src in self._srcs():
-            self.assertTrue(
-                'if (sn != \'keep_wait\') and (not _close_order_window):' in src,
+            self.assertIn(
+                "if (sn != 'keep_wait') and (not _close_order_window)",
+                src,
                 f'{rel}: 日K策略必須在非下單窗口時跳過（否則又會盤中即時下單、與回測不同口徑）')
+            self.assertIn("and (not _stop_fired):", src,
+                          f'{rel}: 非窗口時的唯一例外只能是「盤中停損已觸發」')
             # keep_wait 必須被排除在閘門之外（該腿是分鐘級機制，不受本次對齊影響）
             self.assertTrue("sn != 'keep_wait'" in src, f'{rel}: 閘門需明確排除 keep_wait')
+            # 例外不可被寫成「不看窗口」⇒ 閘門內必須仍有 continue（真的跳過，不是只印 log）
+            self.assertIn('if (sn != \'keep_wait\') and (not _close_order_window) and (not _stop_fired):\n            continue',
+                          src, f'{rel}: 閘門內必須 continue（跳過策略段）')
 
     def test_skip_happens_after_history_update(self):
         """跳過點必須在「更新當日合成K」之後：否則當日 high/low 不會被追蹤、ATR 會失真"""

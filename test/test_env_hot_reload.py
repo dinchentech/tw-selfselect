@@ -85,7 +85,8 @@ class TestTraderWiring(unittest.TestCase):
     def test_check_runs_every_loop_before_ordering(self):
         """指紋檢查必須在主迴圈內、且在 13:25 下單視窗之前（當天才來得及生效）。"""
         i_fp = src_text.index("_env_fp_now = env_fingerprint()")
-        i_close = src_text.index("if (sn != 'keep_wait') and (not _close_order_window):")
+        # 2026-12-09（v1.1.62）：閘門多了「盤中停損已觸發」的例外；指紋檢查仍必須在它之前。
+        i_close = src_text.index("if (sn != 'keep_wait') and (not _close_order_window)")
         self.assertLess(i_fp, i_close)
 
     def test_first_loop_does_not_reload(self):

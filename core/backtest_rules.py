@@ -113,6 +113,98 @@ def stop_loss_env(key: str = "STOP_LOSS_PCT", default: float = 0.0) -> float:
         return float(default)
 
 
+# ── 盤中成交模型的近似（2026-12-09，v1.1.62）───────────────────────────────
+# 為什麼要近似而不是實測：使用者不採購分K歷史（玉山只給當天、FinMind 需訂閱），
+# 所以「盤中執行」只能用**日K OHLC** 逼近。已知偏差（不可消除，只能誠實記錄）：
+#   ① 同一天「先觸價還是先反彈」的順序不可知（日K 只有 open/high/low/close）。
+#   ② 觸價後的真實成交價可能比門檻更差（滑價）；這裡一律假設「觸價即成交在門檻」。
+#   ③ 限價階梯假設「當日最多成交一次、成交在該階價格」。
+# ②③ 都**偏樂觀**（不會高估成本）⇒ 結果要當成「值不值得做」的**上界**：上界不划算就不必細算。
+# 真正的實盤驗證要靠 `logs/intraday_buckets.jsonl`（每 N 分鐘記一次現價）累積後的 shadow 比對。
+def _row_of(row):
+    """取出 `(open, high, low, close)`；缺欄／NaN／非正價 ⇒ `None`。"""
+    if row is None:
+        return None
+    try:
+        o = float(row.get('open'))
+        h = float(row.get('high'))
+        l = float(row.get('low'))
+        c = float(row.get('close'))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if any(v != v for v in (o, h, l, c)):      # NaN
+        return None
+    if min(o, h, l, c) <= 0:
+        return None
+    return o, h, l, c
+
+
+def intraday_stop_fill(row, threshold) -> float:
+    """盤中停損的近似成交價（`0.0` ＝ 當日不觸發）。
+
+    - `open <= threshold`（開盤就跳空破線）⇒ 成交於 **open**（比門檻更差 ⇒ 方向悲觀，安全）
+    - 否則 `low <= threshold` ⇒ 成交於 **threshold**
+    - 其他 ⇒ `0.0`
+
+    與「收盤價停損」（`stop_hit` ＋ 以收盤價成交）的差別：盤中版會在*收盤價還在門檻之上*的那一天
+    就出場（當日最低跌破），所以它通常**更早、也更低**出場——回測要量的就是這個差。
+    """
+    try:
+        thr = float(threshold)
+    except (TypeError, ValueError):
+        return 0.0
+    vals = _row_of(row)
+    if vals is None or thr <= 0:
+        return 0.0
+    o, _h, l, _c = vals
+    if o <= thr:
+        return o
+    if l <= thr:
+        return thr
+    return 0.0
+
+
+def ladder_fill(row, side, limit, prev_close=None, gap_max_pct=0.0) -> float:
+    """隔日盤中「限價階梯」的近似成交價（`0.0` ＝ 當日沒成交）。
+
+    - `side='buy'`：開盤已在限價之下 ⇒ 成交於 `open`（更便宜）；否則當日最低 ≤ 限價 ⇒ 成交於限價。
+    - `side='sell'`：對稱用 `open >= 限價` / `high >= 限價`。
+    - `gap_max_pct > 0` 且 `prev_close > 0`：`|open/prev_close−1|` 超過它就**不成交**
+      （＝實盤「跳空太大不追」的守門；對應未來的 `EXEC_GAP_MAX_PCT`）。
+    """
+    vals = _row_of(row)
+    if vals is None:
+        return 0.0
+    try:
+        lim = float(limit)
+    except (TypeError, ValueError):
+        return 0.0
+    if lim <= 0:
+        return 0.0
+    o, h, l, _c = vals
+    try:
+        gap_max = float(gap_max_pct or 0.0)
+    except (TypeError, ValueError):
+        gap_max = 0.0
+    if gap_max > 0 and prev_close:
+        try:
+            pc = float(prev_close)
+        except (TypeError, ValueError):
+            pc = 0.0
+        if pc > 0 and abs(o / pc - 1.0) * 100.0 > gap_max:
+            return 0.0
+    side = str(side).lower()
+    if side in ('buy', 'b', '1'):
+        if o <= lim:
+            return o
+        return lim if l <= lim else 0.0
+    if side in ('sell', 's', '-1'):
+        if o >= lim:
+            return o
+        return lim if h >= lim else 0.0
+    raise ValueError(f"ladder_fill: 不認識的 side={side!r}（只接受 buy／sell）")
+
+
 def skip_quarter_value(held_values, early_cash) -> float:
     """MDB「跳過換股、續抱」那一季的帳戶價值 = **續抱持股市值 ＋ 提前出場回籠的現金**。
 
@@ -185,7 +277,7 @@ def caliber_tag(exec_mode, *, dca=0.0, lock_at="fill", rebal_months=1, top_n=5, 
                 idle_cash_asset="", park_ma200=False, bo_confirm=0, bo_ma=False,
                 fill_mode="proportional", scoring_model="legacy",
                 factor_revenue=True, max_per_sector=0, delisted=True, pool_n=50,
-                strat_mode="form") -> str:
+                strat_mode="form", exec_model="close", stop_mode="close") -> str:
     """`results/*.json`、`daily_*`／`exposure_*` CSV 的**口徑後綴**（不含窗口、前綴、副檔名）。
 
     只把「非基準值」的旋鈕寫進檔名，讓同一窗口的不同口徑不會互相覆蓋；基準值
@@ -216,7 +308,9 @@ def caliber_tag(exec_mode, *, dca=0.0, lock_at="fill", rebal_months=1, top_n=5, 
         + (f"_sec{max_per_sector}" if max_per_sector > 0 else "") \
         + ("" if delisted else "_surv") \
         + (f"_pool{pool_n}" if pool_n != 50 else "") \
-        + ("" if str(strat_mode) == "form" else f"_{strat_mode}")
+        + ("" if str(strat_mode) == "form" else f"_{strat_mode}") \
+        + ("" if str(exec_model) == "close" else f"_exec{exec_model}") \
+        + ("" if str(stop_mode) == "close" else f"_stop{stop_mode}")
     return tag
 
 
@@ -251,6 +345,8 @@ ENV_OVERRIDE_KEYS = (
     #   否則 `PRESET=aggressive FACTOR_REVENUE=0` 會被 preset 覆寫，跟文件寫的規則相反。
     "SCORING_MODEL", "FACTOR_REVENUE", "MAX_PER_SECTOR", "UNIVERSE_DELISTED",
     "PRESET", "SELFSELECT_PRESET", "SELFSELECT_FACTOR_REVENUE", "SELFSELECT_MAX_PER_SECTOR",
+    # 2026-12-09：盤中成交模型與停損判定單位（v1.1.62）
+    "EXEC_MODEL", "EXEC_LADDER_PCT", "EXEC_GAP_MAX_PCT", "STOP_INTRADAY",
     # 資料來源／選股工具
     "HIST_SHARES", "SELECTOR_LOOKBACK_DAYS",
 )

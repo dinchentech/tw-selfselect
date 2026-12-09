@@ -33,6 +33,11 @@ from core.lots import board_lot_qty, fit_buy_qty, sell_lot_qty
 # 硬停損規則與回測**共用同一支函式**（2026-11-20，v1.1.44）：`stop_hit`／`stop_loss_env`
 # 原本只有回測在用，實盤沒有任何停損 ⇒ 見模組下方 `stop_loss_pct_now()` 的說明。
 from core.backtest_rules import stop_hit, stop_loss_env
+# 盤中「每 N 分鐘一單位」的時鐘（2026-12-09，v1.1.62）：日K訊號不動，只把**停損判定**與
+# 「進出時機」搬到盤中。純時間數學，見 `core/bar_clock.py` 與 `cairn/bar-timeframe.md`。
+from core import bar_clock
+# 停損的**純決策**（時窗／bucket／當沖防線／沒有成本基礎／沒有報價都在裡面，可單獨測試）。
+from core import live_stop
 import sys
 
 # ── 網路呼叫預設 timeout（避免主迴圈卡死）──────────────────────────────
@@ -102,6 +107,24 @@ def start_watchdog():
 def stop_loss_pct_now() -> float:
   """目前生效的硬停損百分比（0＝停用）。每次呼叫都讀 env ⇒ `.env` 熱重載後立刻生效。"""
   return stop_loss_env('STOP_LOSS_PCT', 0.0)
+
+
+# ── 停損判定的時窗與單位（2026-12-09，v1.1.62）──────────────────────────────
+# 使用者原話：「當日之前都是以日為單位，但是當日之內可不可以改以每 10 分鐘或半小時為一單位，
+#   因為一日內的起伏也很大？」
+# 裁定（同一次對話）：**日K訊號不動**（訊號仍在 13:25 收盤前判定，與回測同口徑），
+#   盤中只做兩件事 —— ① 硬停損每 N 分鐘判定一次；② 進出執行以 N 分鐘為單位。
+# 為什麼只搬停損不需要分K歷史：`stop_hit()` 是「現價 vs 均價」的純比較，不是指標計算
+#   （見 `cairn/bar-timeframe.md`：rolling/ATR/RSI 換週期等於換一組策略，需分K歷史＋walk-forward）。
+# 預設 `STOP_CHECK_WINDOW=close` ⇒ **行為與 v1.1.61 完全相同**（換版不動任何倉位）。
+def stop_check_window_now() -> str:
+  """`close`（只在 13:25–13:30 判定，舊行為）或 `intraday`（09:00–13:30，每 N 分鐘）。"""
+  return bar_clock.stop_window_mode()
+
+
+def stop_check_minutes_now() -> int:
+  """停損判定單位（分鐘）；未設 `STOP_CHECK_MIN` 就跟隨 `BAR_INTERVAL_MIN`（預設 10）。"""
+  return bar_clock.stop_minutes()
 
 
 def avg_entry_cost(stock_alloc, symbol):
@@ -1089,6 +1112,13 @@ def main():
   #    「當下指紋」重新初始化，於是下一段的比對 `_env_fp_now != _env_fp_seen['v']` **永遠是 False**
   #    ⇒ 即時生效從來沒觸發過（實際退回「隔天 08:40 才生效」）。狀態必須活在迴圈外面。
   _env_fp_seen = {'v': env_fingerprint()}
+  # ── 盤中 bucket 狀態（2026-12-09，v1.1.62；必須活在迴圈外面，理由同 `_env_fp_seen`）──
+  #   `_stop_bucket_seen[symbol]`：該檔上一次判停損的 bucket key ⇒ 同一個 10/30 分鐘內只判一次。
+  #   `_snap_bucket_seen[symbol]`：現價快照（`logs/intraday_buckets.jsonl`）的 bucket key。
+  #   `_bar_day`：跨日重置（bucket key 本身含日期，這裡只是不讓 dict 無限長）。
+  _stop_bucket_seen = {}
+  _snap_bucket_seen = {}
+  _bar_day = {'day': None}
 
   def _reload_env_config(reason):
       """重新載入 `.env` 並把 PORTFOLIO_CONFIG 換成新的一份（新標的順手初始化日K）。
@@ -1280,6 +1310,18 @@ def main():
         except Exception as _rse:
           print(f'⚠️ 自選股待對帳異常（不影響交易）：{_rse}')
 
+      # ── 盤中「每 N 分鐘一單位」的設定（2026-12-09，v1.1.62）────────────────
+      # 每圈重讀 env ⇒ `.env` 熱重載（最慢 1 分鐘）就生效，不必重啟容器。
+      # `_stop_mode=close`（預設）＝停損仍只在 13:25–13:30 判定，行為與 v1.1.61 相同。
+      _stop_mode = stop_check_window_now()
+      _stop_min = stop_check_minutes_now()
+      _snap_min = bar_clock.interval_minutes()      # 快照一律用 BAR_INTERVAL_MIN（可能比停損判定粗）
+      _snap_on = bar_clock.snapshots_enabled()
+      if _bar_day.get('day') != today_str:
+        _stop_bucket_seen.clear()       # 跨日重置（bucket key 本身含日期，這裡只是不讓 dict 無限長）
+        _snap_bucket_seen.clear()
+        _bar_day['day'] = today_str
+
       # ── 停泊釋出（2026-11-02 改成「下單前才賣」）──────────────────────────
       # 原本在窗口一開始就把停泊部位全部賣掉；若那一檔當天其實買不到（被過熱閘門擋、
       # 下單失敗），就會變成「賣 0050 → 沒買到 → 當天再停泊回去」的每日來回 churn
@@ -1291,6 +1333,7 @@ def main():
         try:
           acd = portfolio_history[symbol]
           sn = cfg['strategy']
+          px_now = 0.0            # 本圈現價（日K分支會填；keep_wait 分支沒有取價時維持 0）
           if (MAX_DAILY_TRADES_PER_SYMBOL > 0):
             sym_trades_today = daily_symbol_trades.get(symbol, 0)
             if (sym_trades_today >= MAX_DAILY_TRADES_PER_SYMBOL):
@@ -1334,10 +1377,75 @@ def main():
           if (len(acd) > 100):
             acd = acd.iloc[(- 100):]
           portfolio_history[symbol] = acd
+          # ── 盤中硬停損（2026-12-09，v1.1.62）──────────────────────────────────
+          # `_stop_mode=intraday` 時：09:00–13:30 之間**每 N 分鐘**判一次，不再等 13:25。
+          # 判定價＝本圈現價（`px_now`；keep_wait 沒有取價時用「今天的分鐘K」收盤，不是昨天的日K）。
+          # 三個硬守門（不論旋鈕）：
+          #   ① 今天已經交易過的檔今天不再出手（當沖防線；使用者裁定不開現股當沖）
+          #   ② 停損一律全數出場，且走既有下單路徑（整股對齊／風控／成交確認／帳本／通知）
+          #   ③ 報價取不到就不判（不拿壞價停損）
+          _stop_exit = False
+          _stop_fired = False
+          _stop_held = 0
+          _stop_pct = stop_loss_pct_now()
+          # 判定價**只接受今天的價**：日K分支是本圈剛抓的報價（`px_now > 0` 才更新 acd）；
+          # 取不到就回 0 ⇒ `decide_stop()` 回 `no_price`、不判（絕不拿昨天收盤當今天現價停損）。
+          # `keep_wait` 分支沒有取報價，改用「今天的分鐘K」收盤；連分鐘K都不是今天的 ⇒ 一樣不判。
+          _stop_px = float(px_now) if (px_now and px_now > 0) else 0.0
+          if (_stop_px <= 0) and acd is not None and len(acd) and str(acd.index[-1])[:10] == today_str:
+            try:
+              _stop_px = float(acd['close'].iloc[-1])
+            except Exception:
+              _stop_px = 0.0
+          _bucket_key = bar_clock.bucket_key(now, _stop_min)
+          _stop_due = (_stop_mode == 'intraday') and bar_clock.bucket_due(
+              _stop_bucket_seen.get(symbol), now, _stop_min)
+          if _stop_mode == 'intraday':
+            _stop_bucket_seen[symbol] = _bucket_key      # 判過就記，同一 bucket 不重複判
+          _held_stop = int(holdings.get(symbol, 0) or 0)
+          _entry_stop = avg_entry_cost(stock_alloc, symbol)
+          _traded_today = int(daily_symbol_trades.get(symbol, 0) or 0)
+          _stop_dec = live_stop.decide_stop(px=_stop_px, held=_held_stop, entry=_entry_stop,
+                                            stop_pct=_stop_pct, mode=_stop_mode,
+                                            traded_today=_traded_today, due=_stop_due)
+          if _stop_dec.get('reason') == 'traded_today':
+            print(f'⏸️  {symbol} 盤中停損跳過：今天已交易 {_traded_today} 次'
+                  f'（不開現股當沖 ⇒ 同日不可來回）')
+          if _stop_dec.get('fire'):
+            _thr_stop = float(_stop_dec.get('threshold') or 0.0)
+            _stop_fired = True
+            _stop_held = _held_stop          # 實質的 signal／股數在策略段之後套用（見下方停損區塊）
+            print(f'🛑 {symbol} 盤中觸發硬停損 −{_stop_pct:g}%（{now.strftime("%H:%M")}，'
+                  f'每 {_stop_min} 分鐘判定）：現價 {_stop_px:.2f} ≤ 均價 {_entry_stop:.2f}'
+                  f'×(1−{_stop_pct:g}%)={_thr_stop:.2f} ⇒ 全數出場 {_held_stop} 股')
+            if (_stop_notified.get(symbol) != today_str):
+              _stop_notified[symbol] = today_str
+              send_telegram_message(
+                f'🛑 *{escape_md(symbol)}* 盤中觸發硬停損 −{_stop_pct:g}%\n'
+                f'現價 {_stop_px:.2f} ≤ 均價 {_entry_stop:.2f} ×(1−{_stop_pct:g}%) = {_thr_stop:.2f}\n'
+                f'⇒ 全數出場 {_held_stop} 股（不看策略賣訊；{now.strftime("%H:%M")} 判定）')
+          # ── 盤中每 N 分鐘的現價快照（純觀測、不下單；2026-12-09 v1.1.62）────────
+          # 為什麼要記：使用者不採購分K歷史（玉山只給當天、FinMind 需訂閱）⇒
+          #   事後要回答「若把執行延到盤中／限價階梯，會成交在哪一價」只能靠這條時間序列。
+          _snap_key = bar_clock.bucket_key(now, _snap_min)
+          if _snap_on and bar_clock.bucket_due(_snap_bucket_seen.get(symbol), now, _snap_min):
+            _snap_bucket_seen[symbol] = _snap_key
+            if _stop_px and _stop_px > 0:
+              try:
+                with open('logs/intraday_buckets.jsonl', 'a', encoding='utf-8') as _bf:
+                  _bf.write(json.dumps({'ts': now.strftime('%Y-%m-%dT%H:%M:%S'),
+                                        'date': today_str, 'symbol': symbol,
+                                        'bucket': (_snap_key or [None, None])[1],
+                                        'interval_min': _snap_min, 'px': round(_stop_px, 2),
+                                        'strategy': cfg['strategy']}, ensure_ascii=False) + '\n')
+              except Exception as _bfe:
+                print(f'⚠️ {symbol} 盤中快照寫入失敗（不影響交易）：{_bfe}')
           # ── 日K策略只在「收盤前下單窗口」（預設 13:25–13:30）判定與下單（2026-09-16）──
           # 回測是「當日收盤判定、以收盤價成交」（close_at）；盤中即時判定等於拿開盤價當收盤價，
           # 會做出回測不會做的交易（2026-09-16 2006 實例）。keep_wait（純訊號型加碼）不受影響。
-          if (sn != 'keep_wait') and (not _close_order_window):
+          # ⚠️ 2026-12-09（v1.1.62）：唯一例外是**盤中停損已觸發**（`_stop_fired`）——那是風控
+          #   而非策略訊號，不受收盤口徑限制；除此之外這條閘門對日K策略一字不動。
+          if (sn != 'keep_wait') and (not _close_order_window) and (not _stop_fired):
             continue
           # 固定式 auto：監控期用動態路由(決定買訊)；已買入鎖定後用該固定策略(不再每日重路由)
           _was_auto = (cfg['strategy'] == 'auto')
@@ -1378,7 +1486,7 @@ def main():
                   and holdings.get(symbol, 0) <= 0
                   and symbol not in SELFSELECT_FILLED):
             signal = 1
-          if (sn == 'keep_wait'):
+          if (sn == 'keep_wait') and (not _stop_fired):
             kw_max_entry_price = float(cfg.get('max_entry_price', 0))
             
           
@@ -1496,16 +1604,23 @@ def main():
                   signal = 0
             if (signal == 0):
               continue
-          # ── 實盤硬停損（2026-11-20，v1.1.44；說明見模組層 `stop_loss_pct_now`）──────
+          # ── 實盤硬停損（2026-11-20 v1.1.44；2026-12-09 v1.1.62 盤中版）──────────────
           # 位置刻意在「策略訊號之後、下單之前」：停損是**最後一道**且會覆蓋策略訊號，
           # 但走的仍是同一條下單路徑（整股對齊／風控／成交確認／帳本／通知），不另寫一套下單邏輯。
-          #   · 只在 13:25–13:30 窗口判定 ⇒ 與日K策略同口徑（keep_wait 也一樣，不會盤中亂賣）
-          #   · 判定價＝本圈 px（=acd 最新收盤=現價），與回測「收盤價判定」一致
+          #   · `_stop_mode=intraday`：判定已在上方「盤中硬停損」區塊做完（每 N 分鐘一個 bucket），
+          #     這裡只負責把結果套成 signal＝-1／全數出場。
+          #   · `_stop_mode=close`（預設）：維持 v1.1.44 行為 —— 只在 13:25–13:30 判定一次，
+          #     與回測「當日收盤判定」同口徑（keep_wait 也一樣，不會盤中亂賣）。
           #   · 觸發＝全數出場；`_stop_exit` 讓下面 PROFIT_MARGIN 的防 churn 門檻不要擋停損
           #     （PROFIT_MARGIN 是「小額別賣」的防手續費機制，不是風控 ⇒ 停損必須穿過它）
           _stop_exit = False
           _stop_pct = stop_loss_pct_now()
-          if _close_order_window and (_stop_pct > 0):
+          if _stop_fired:
+            signal = -1
+            position_size = int(_stop_held)
+            px = float(_stop_px)
+            _stop_exit = True
+          elif _close_order_window and (_stop_pct > 0) and (_stop_mode == 'close'):
             _held_stop = int(holdings.get(symbol, 0) or 0)
             _entry_stop = avg_entry_cost(stock_alloc, symbol)
             if (_held_stop > 0) and stop_hit(px, _entry_stop, _stop_pct):
@@ -1719,9 +1834,15 @@ def main():
               #   券商回報取消成功後才用「現價 − 滑價」重送一次。為什麼：留著的活單可能稍後成交，
               #   帳本卻已經把沒賣掉的股數加回去（12/02 的 2603：772 股只成 1 股）。
               if ((action == 'SELL') and ((_filled is None) or (_filled < position_size))):
+                # 2026-12-09（v1.1.62）：撤單重送的時窗要跟著「這張賣單為什麼賣」走——
+                #   盤中停損在 10:0x 送出時 `close_order_window_open()` 是 False ⇒ 取消＋重送整段
+                #   會被跳過（`window_open` 的語意是「現在還來得及重送嗎」）。
+                #   停損屬風控：09:00–13:30 都在盤中，可用盤中時窗；其餘賣出維持原本收盤窗口。
+                _settle_window = (intraday_trade_window(is_tday, h, m) if _stop_exit
+                                  else close_order_window_open(now))
                 _sell_settle = settle_unfilled_sell(broker, symbol, position_size, _filled,
                                                     order_result, price=px, label='賣出',
-                                                    window_open=close_order_window_open(now))
+                                                    window_open=_settle_window)
                 for _sn in (_sell_settle.get('notes') or []):
                   print(_sn)
                 if _sell_settle.get('filled') is not None:

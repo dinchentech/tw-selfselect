@@ -9,9 +9,10 @@
 
 ## 版本沿革
 
-> **線上部署狀態（2026-12-04 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.60**
-> （banner `build 2026-12-04 13:08:06／指紋 170a9a32`，2026-12-04 20:11 由使用者手動部署）。
-> **v1.1.61 待部署**：停泊對帳的同日誤報修正（庫存只含「當日未交割」那段）。
+> **線上部署狀態（2026-12-09 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.61**
+> （banner `build 2026-12-04 20:13:43／指紋 c524fb4a`，已由 12/07 的 VM log 逐位核對）。
+> **v1.1.62 待部署**：盤中「每 N 分鐘一單位」的停損判定（`core/bar_clock.py`＋`core/live_stop.py`）
+> ＋回測的執行模型（`EXEC_MODEL`／`STOP_INTRADAY`）。**預設值全部等於舊行為**，換版不動倉位。
 > `deploy_source.sh` 一律由使用者手動執行。
 > ⚠️ `.env` **不隨部署同步**（`deploy_source.sh` 會保留 VM 上既有的 `.env`）⇒ A/C 閘門預設就開，
 > 不需要加任何設定；要關閉才需要在 VM 的 `.env` 加 `PARK_MARKET_FILTER=false` 並重啟容器。
@@ -24,6 +25,19 @@
   依使用者裁定「**非程式本身的變更不要動版號**」**撤回**，程式版本回到 `1.1.3`。
   教材／文件／`.env`／cache／報告 JSON 的變更一律不升版號；只有 `core/`、`scripts/`、`strategies/`、`data/`、`utils/`、
   `selfselect_trader.py` 這類執行期程式的修改才 +1。
+- `1.1.62`（2026-12-09）**盤中「每 N 分鐘一單位」的停損判定**（`core/bar_clock.py`、`core/live_stop.py`、
+  `selfselect_trader.py`）＋回測的執行模型（`core/backtest_rules.py`、`scripts/backtest_plan2_monthly_3group.py`）。
+  使用者原話：「當日之內可不可以改以每 10 分鐘或半小時為一單位，因為一日內的起伏也很大？」
+  同一次對話裁定：**日K訊號不動**（仍只在 13:25–13:30 判定，與回測同口徑）、**不開現股當沖**（同日不可來回）、
+  **不採購分K歷史**（玉山只給當天、FinMind 需訂閱）⇒ 只有「停損判定」與「進出成交時機」搬到盤中。
+  `STOP_CHECK_WINDOW=close`（**預設**）＝與 v1.1.61 完全相同；設 `intraday` 才會 09:00–13:30 每
+  `STOP_CHECK_MIN`（預設跟隨 `BAR_INTERVAL_MIN`＝10）分鐘判一次。決策順序在 `core/live_stop.decide_stop`：
+  今天交易過（當沖防線）→ 無成本基礎 → 無報價 → 才比價格；`no_price` 不會被當成「跌到 0」。
+  實盤停損賣出的撤單重送改用盤中時窗（`intraday_trade_window`），否則 10:0x 的停損拿不到「取消＋重送」。
+  回測新增 `EXEC_MODEL=close|next_open|ladder`、`STOP_INTRADAY`（日K OHLC 近似盤中路徑，已知偏差寫在
+  `core/backtest_rules.py`）；`results/*` 檔名帶 `_exec*`／`_stop*` 以免互相覆蓋。
+  觀測：每 bucket 把現價寫進 `logs/intraday_buckets.jsonl`（`INTRADAY_SNAPSHOT=1`，純觀測、不下單）。
+  知識：`cairn/bar-timeframe.md`。
 - `1.1.61`（2026-12-04）**停泊對帳的同日誤報修正**（`core/park_asset.py`＋`selfselect_trader.py`）。
   12/04 實況：B 閘門延後一天後，13:25 停泊買進 0050 **2,000 股 @96.45**（整股對齊 2,068→2,000，全額成交，
   `transactions qty=2000`、`inventories qty_bm=2000`），帳本 780+2,000=**2,780 股**。
@@ -621,7 +635,7 @@ import hashlib
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.61"
+APP_VERSION = "1.1.62"
 
 # ── 建置標記 ─────────────────────────────────────────────────────────────
 # ⚠️ 這裡**不是**「程式啟動時間」。原本 banner 用 `datetime.now()` 當 BUILD_DATE，

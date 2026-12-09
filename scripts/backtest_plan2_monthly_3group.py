@@ -228,7 +228,7 @@ HOT_EXIT_GROUPS = set(x.strip() for x in os.getenv("HOT_EXIT_GROUPS", "normal,me
 # 這裡提供對照組：`STOP_LOSS_PCT=10` = 收盤價 ≤ 成本 ×(1−10%) 即全部出場（日頻收盤口徑，與本檔一致）。
 # 規則本體在 core/backtest_rules.py（純函式、可獨立測試，不必匯入本檔的重型快取載入）。
 from core.backtest_rules import (signal_strategy, stop_hit, stop_loss_env, leverage_for_target,  # noqa: E402
-                                 above_ma200, caliber_tag)
+                                 above_ma200, caliber_tag, intraday_stop_fill, ladder_fill)
 
 
 def _caliber_suffix() -> str:
@@ -246,9 +246,30 @@ def _caliber_suffix() -> str:
                        bo_confirm=BREAKOUT_CONFIRM_DAYS, bo_ma=BREAKOUT_MA_CONFIRM, fill_mode=FILL_MODE,
                        scoring_model=SCORING_MODEL, factor_revenue=FACTOR_REVENUE,
                        max_per_sector=MAX_PER_SECTOR, delisted=include_delisted(),
-                       pool_n=POOL_N, strat_mode=STRAT_MODE)
+                       pool_n=POOL_N, strat_mode=STRAT_MODE,
+                       # 2026-12-09（v1.1.62）：盤中成交模型與停損判定單位也要進檔名，
+                       # 否則同窗口的 close／next_open／ladder 會互相覆蓋（比照 2026-11-05 的 strat_mode 事故）。
+                       exec_model=EXEC_MODEL,
+                       stop_mode=("intraday" if STOP_INTRADAY else "close"))
 
 STOP_LOSS_PCT = stop_loss_env("STOP_LOSS_PCT", 0.0)
+# ── 盤中執行模型（2026-12-09，v1.1.62；預設＝close＝現行行為）────────────────
+# 為什麼：使用者問「日內起伏很大，進出時機能不能改以 10/30 分鐘為一單位」。
+#   本回測用日K OHLC 近似「訊號日 13:25 定案 → 隔日盤中執行」（`EXEC_APPLY=signal` 口徑：
+#   **只作用訊號驅動的買賣**，每月換股（A 模式）仍在收盤執行）。
+#   `close`      = 當日收盤成交（現行所有結果的口徑）
+#   `next_open`  = 隔日開盤成交（衡量「訊號延後一天」的代價）
+#   `ladder`     = 隔日盤中限價：買單限價 = 前收 ×(1−EXEC_LADDER_PCT%)、賣單限價 = 前收；
+#                  開盤已在限價內 ⇒ 以開盤價成交（更有利）；跳空超過 `EXEC_GAP_MAX_PCT` ⇒ 不成交
+#   `STOP_INTRADAY=1`：停損改成「當日最低觸價就出場」（`intraday_stop_fill`），與
+#                  `STOP_CHECK_WINDOW=intraday` 的實盤行為對應；停損**不延後**（風控優先）。
+_EXEC_MODEL_RAW = os.getenv("EXEC_MODEL", "close").strip().lower()
+EXEC_MODEL = _EXEC_MODEL_RAW if _EXEC_MODEL_RAW in ("close", "next_open", "ladder") else "close"
+if _EXEC_MODEL_RAW != EXEC_MODEL:
+    print(f"⚠️ EXEC_MODEL={_EXEC_MODEL_RAW!r} 不認識 ⇒ 回退 close")
+EXEC_LADDER_PCT = float(os.getenv("EXEC_LADDER_PCT", "0.5"))   # 買單願意等的回檔幅度（%）
+EXEC_GAP_MAX_PCT = float(os.getenv("EXEC_GAP_MAX_PCT", "3"))   # 跳空超過此% 就不追
+STOP_INTRADAY = os.getenv("STOP_INTRADAY", "0") == "1"
 _MF_BLOCKED = [0]      # 大盤年線濾網累計擋下的買進次數（每次跑回測重設）
 
 # 產業對照／月營收快取（由 load_data() 填入）。這裡先給空預設值：
@@ -950,6 +971,32 @@ def close_at(sid, d):
     return float(r.loc[d, "close"]) if d in r.index else 0.0
 
 
+def row_at(sid, d):
+    """該日的原始 OHLC 列（缺價／NaN ⇒ None）——盤中成交模型要用。
+
+    ⚠️ `_roll()` 只對 `close` 做 ffill；open/high/low 缺日就是 NaN ⇒ `_row_of()` 回 None
+    ⇒ 那些日子「不成交」（誠實：不知道盤中路徑就不假裝知道）。
+    """
+    r = _roll(sid)
+    if d not in r.index:
+        return None
+    row = r.loc[d]
+    try:
+        if not (float(row.get('open')) > 0):
+            return None
+    except (TypeError, ValueError):
+        return None
+    return row
+
+
+def open_at(sid, d):
+    r = row_at(sid, d)
+    try:
+        return float(r.get('open')) if r is not None else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def strat_for(group, idx):
     return GROUPS[group]["strats"][idx % len(GROUPS[group]["strats"])]
 
@@ -1016,6 +1063,9 @@ def run_group(gkey, leverage=None):
     deployed_hist = {}   # dts -> 實際投入在「持股」的資金（shares × 價）
     alloc_hist = {}      # dts -> 分配到「股票桶」的資金（bucket + 持股）＝已承諾但尚未全買
     stop_count = [0]     # 硬停損觸發次數（STOP_LOSS_PCT>0 時才有意義）
+    _pend_buy = {}       # sid -> {'budget','limit','ref_close','strat'}（EXEC_MODEL!=close 時的隔日買單）
+    _pend_sell = {}      # sid -> {'limit','ref_close'}（同上，隔日賣單）
+    _EXEC_STATS = {"buy_fill": 0, "buy_miss": 0, "sell_fill": 0, "sell_miss": 0}
     park_prev = [0.0]    # 前一日停泊金額（閒置資金押 IDLE_CASH_ASSET 用）
     _PARK_PREV_DATE = [None]   # 停泊報酬結算所用的前一日（交易日）
     park_hist = {}       # dts -> 當日停泊金額（供報告利用率）
@@ -1040,6 +1090,59 @@ def run_group(gkey, leverage=None):
             if _pp and _pn and _pp > 0:
                 cash += park_prev[0] * (_pn / _pp - 1.0 - PARK_COST / 252.0)
             _PARK_PREV_DATE[0] = dts
+
+        # ── 隔日盤中執行（EXEC_MODEL=next_open|ladder；2026-12-09 v1.1.62）──────────
+        # 前一天 13:25 定案的**訊號**買賣，今天用開盤價或限價階梯成交；一天內沒成 ⇒ 作廢
+        # （實盤對應 EXEC_DEADLINE；每月換股仍走收盤，見上方常數說明）。
+        # 資金路徑不對稱的處理：買單的錢在 bucket 裡（未成交就留在 bucket，等同實盤保留現金），
+        # 賣單未成交就是部位還在（實盤也是這樣）。
+        if EXEC_MODEL != "close":
+            for sid, it in list(_pend_buy.items()):
+                _del_buy = True
+                try:
+                    if sid in positions and positions[sid]["shares"] == 0:
+                        _row = row_at(sid, dts)
+                        if EXEC_MODEL == "next_open":
+                            fill = open_at(sid, dts)
+                        else:
+                            fill = ladder_fill(_row, "buy", it["limit"], it["ref_close"], EXEC_GAP_MAX_PCT)
+                        if fill > 0 and not entry_overheat(sid, dts) and buy_allowed(dts):
+                            budget = it["budget"]
+                            notional = budget * lev
+                            bought = buy_cost(notional, fill)
+                            positions[sid]["shares"] = bought / fill
+                            positions[sid]["debt"] = max(0.0, notional - budget)
+                            positions[sid]["entry"] = fill
+                            positions[sid]["peak"] = fill
+                            bucket[sid] = max(0.0, budget - notional)
+                            if positions[sid]["strat"] is None:
+                                positions[sid]["strat"] = it["strat"]
+                            _EXEC_STATS["buy_fill"] += 1
+                        else:
+                            _EXEC_STATS["buy_miss"] += 1
+                finally:
+                    if _del_buy:
+                        _pend_buy.pop(sid, None)
+            for sid, it in list(_pend_sell.items()):
+                try:
+                    if sid in positions and positions[sid]["shares"] > 0:
+                        _row = row_at(sid, dts)
+                        if EXEC_MODEL == "next_open":
+                            fill = open_at(sid, dts)
+                        else:
+                            fill = ladder_fill(_row, "sell", it["limit"], it["ref_close"], EXEC_GAP_MAX_PCT)
+                        if fill > 0:
+                            sh = positions[sid]["shares"]
+                            bucket[sid] = (bucket.get(sid, 0.0) + sell_net(sh * fill, sid)
+                                           - positions[sid].get("debt", 0.0))
+                            positions[sid]["debt"] = 0.0
+                            positions[sid]["shares"] = 0.0
+                            positions[sid]["strat"] = strategy_after_exit(positions[sid]["strat"], 0.0)
+                            _EXEC_STATS["sell_fill"] += 1
+                        else:
+                            _EXEC_STATS["sell_miss"] += 1
+                finally:
+                    _pend_sell.pop(sid, None)
 
         # 日初權益（供股災防護回撤評估）
         eq0 = equity(dts)
@@ -1155,11 +1258,25 @@ def run_group(gkey, leverage=None):
             sig = sig_at(sid, _st_today, dts)
             sh = positions[sid]["shares"]
             hot = positions[sid].get("hot", False)
+            if sid in _pend_buy or sid in _pend_sell:
+                continue        # 已有一張「隔日盤中」的委託排隊中 ⇒ 今天不重複決策
             do_sell = (sh > 0 and sig == -1)
             # 硬停損（2026-09-16 評估；STOP_LOSS_PCT=0 → 完全不影響基準）
-            if sh > 0 and stop_hit(px, positions[sid].get("entry", 0.0), STOP_LOSS_PCT):
-                do_sell = True
-                stop_count[0] += 1
+            # 2026-12-09（v1.1.62）：`STOP_INTRADAY=1` ⇒ 改用「當日最低觸價就出場」的近似
+            #   （對應實盤 STOP_CHECK_WINDOW=intraday 的盤中每 N 分鐘判定）。
+            #   停損**不延後**（風控優先），所以不走 EXEC_MODEL 的隔日階梯。
+            _stop_fill = 0.0
+            if sh > 0 and STOP_LOSS_PCT > 0:
+                _entry_px = positions[sid].get("entry", 0.0)
+                if STOP_INTRADAY:
+                    _thr = _entry_px * (1 - STOP_LOSS_PCT / 100.0) if _entry_px > 0 else 0.0
+                    _stop_fill = intraday_stop_fill(row_at(sid, dts), _thr)
+                    if _stop_fill > 0:
+                        do_sell = True
+                        stop_count[0] += 1
+                elif stop_hit(px, _entry_px, STOP_LOSS_PCT):
+                    do_sell = True
+                    stop_count[0] += 1
             # 過熱入場的自適應離場：獲利目標 + 移動停損（避免卡高點；僅對啟用組）
             if _hot_exit and hot and sh > 0:
                 positions[sid]["peak"] = max(positions[sid].get("peak", 0.0), px)
@@ -1168,7 +1285,12 @@ def run_group(gkey, leverage=None):
                 if HOT_TRAIL_PCT > 0 and px <= positions[sid]["peak"] * (1 - HOT_TRAIL_PCT / 100.0):
                     do_sell = True
             if do_sell and sh > 0:
-                proceeds = sell_net(sh * px, sid)
+                _sell_px = _stop_fill if _stop_fill > 0 else px
+                if EXEC_MODEL != "close" and _stop_fill <= 0:
+                    # 訊號賣出延到隔日盤中（限價＝訊號日收盤；跳空過大不成交）
+                    _pend_sell[sid] = {"limit": px, "ref_close": px}
+                    continue
+                proceeds = sell_net(sh * _sell_px, sid)
                 _debt = positions[sid].get("debt", 0.0)
                 # ⚠️ 融資要從「這筆部位的回款」扣掉（不是記回 bucket），否則下一輪買進會把
                 #    借來的錢當自有資金再放大一次 ⇒ 槓桿隨回合數指數成長（2026-10-28 踩過）。
@@ -1184,6 +1306,12 @@ def run_group(gkey, leverage=None):
                     continue   # 過熱拒買（策略訊號在、但買入當下過熱(RSI超買/距高點近)）
                 if not buy_allowed(dts):
                     continue   # 大盤在年線下 → 不買（訊號還在就之後再說）
+                if EXEC_MODEL != "close":
+                    # 訊號買進延到隔日盤中：買單限價 = 訊號日收盤 ×(1−EXEC_LADDER_PCT%)
+                    _pend_buy[sid] = {"budget": bucket[sid],
+                                      "limit": px * (1 - EXEC_LADDER_PCT / 100.0),
+                                      "ref_close": px, "strat": _st_today}
+                    continue
                 budget = bucket[sid]
                 notional = budget * lev                      # 利用率等效放大
                 bought = buy_cost(notional, px)
@@ -1255,7 +1383,9 @@ def run_group(gkey, leverage=None):
             "util_p90": round(float(_util_p90), 4),        # p90 曝險比例
             "util_peak": round(float(_util_peak), 4),      # 尖峰曝險比例（÷當下權益）
             "util_peak_date": (str(_util_peak_d)[:10] if _util_peak_d is not None else None),
-            "stop_count": stop_count[0]}
+            "stop_count": stop_count[0],
+            # 2026-12-09（v1.1.62）：盤中成交模型的成效（close 模式下全是 0）
+            "exec_stats": dict(_EXEC_STATS)}
 
 
 # ── 0050 基準 ───────────────────────────────────────────
@@ -1416,7 +1546,13 @@ def main():
               f"｜尖峰 {res.get('util_peak', 0):.1%}（{res.get('util_peak_date') or '?'}）"
               f" ← 這才是回答「要準備多少資金」的數字（T+2 淨額交割下現金需求更低）")
         if STOP_LOSS_PCT > 0:
-            print(f"  硬停損 −{STOP_LOSS_PCT:g}%：觸發 {res.get('stop_count', 0)} 次")
+            _sm = "盤中觸價" if STOP_INTRADAY else "收盤價"
+            print(f"  硬停損 −{STOP_LOSS_PCT:g}%（{_sm}判定）：觸發 {res.get('stop_count', 0)} 次")
+        if EXEC_MODEL != "close":
+            _es = res.get("exec_stats") or {}
+            print(f"  盤中執行模型 {EXEC_MODEL}：買單成交 {_es.get('buy_fill', 0)}／未成交 {_es.get('buy_miss', 0)}"
+                  f"｜賣單成交 {_es.get('sell_fill', 0)}／未成交 {_es.get('sell_miss', 0)}"
+                  f"（買單限價 −{EXEC_LADDER_PCT:g}%、賣單限價＝前收、跳空上限 {EXEC_GAP_MAX_PCT:g}%）")
         if MARKET_FILTER:
             print(f"  大盤年線濾網（{MF_SOURCE}、MA{MF_WINDOW}）：擋下 {res.get('mf_blocked', 0)} 次買進")
         if FILL_MODE == "topup":
@@ -1461,6 +1597,9 @@ def main():
               f"退回過期 PER {_OH_PER_STALE['n']} 次（兩者皆＝過熱閘門在該查詢上失效；0/0＝完全可信）")
     out = {"start": START, "end": END, "initial": INITIAL, "dca_monthly": DCA_MONTHLY,
            "exec": EXEC, "strat_mode": STRAT_MODE, "swap_mode": SWAP_MODE,
+           # 2026-12-09（v1.1.62）：盤中成交模型（close＝現行口徑）
+           "exec_model": EXEC_MODEL, "exec_ladder_pct": EXEC_LADDER_PCT,
+           "exec_gap_max_pct": EXEC_GAP_MAX_PCT, "stop_intraday": STOP_INTRADAY,
            "overheat_use_per": OH_USE_PER, "lock_at": LOCK_AT,
            "per_miss": _OH_PER_MISS["n"] if OH_USE_PER else 0,
            "per_stale": _OH_PER_STALE["n"] if OH_USE_PER else 0,
