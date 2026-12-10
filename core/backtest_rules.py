@@ -277,7 +277,8 @@ def caliber_tag(exec_mode, *, dca=0.0, lock_at="fill", rebal_months=1, top_n=5, 
                 idle_cash_asset="", park_ma200=False, bo_confirm=0, bo_ma=False,
                 fill_mode="proportional", scoring_model="legacy",
                 factor_revenue=True, max_per_sector=0, delisted=True, pool_n=50,
-                strat_mode="form", exec_model="close", stop_mode="close") -> str:
+                strat_mode="form", exec_model="close", stop_mode="close",
+                park_dip_pct=0.0) -> str:
     """`results/*.json`、`daily_*`／`exposure_*` CSV 的**口徑後綴**（不含窗口、前綴、副檔名）。
 
     只把「非基準值」的旋鈕寫進檔名，讓同一窗口的不同口徑不會互相覆蓋；基準值
@@ -310,7 +311,8 @@ def caliber_tag(exec_mode, *, dca=0.0, lock_at="fill", rebal_months=1, top_n=5, 
         + (f"_pool{pool_n}" if pool_n != 50 else "") \
         + ("" if str(strat_mode) == "form" else f"_{strat_mode}") \
         + ("" if str(exec_model) == "close" else f"_exec{exec_model}") \
-        + ("" if str(stop_mode) == "close" else f"_stop{stop_mode}")
+        + ("" if str(stop_mode) == "close" else f"_stop{stop_mode}") \
+        + (f"_dip{park_dip_pct:g}" if park_dip_pct and float(park_dip_pct) > 0 else "")
     return tag
 
 
@@ -347,6 +349,8 @@ ENV_OVERRIDE_KEYS = (
     "PRESET", "SELFSELECT_PRESET", "SELFSELECT_FACTOR_REVENUE", "SELFSELECT_MAX_PER_SECTOR",
     # 2026-12-09：盤中成交模型與停損判定單位（v1.1.62）
     "EXEC_MODEL", "EXEC_LADDER_PCT", "EXEC_GAP_MAX_PCT", "STOP_INTRADAY",
+    # 2026-12-10：停泊資金回檔加碼（分析用，預設 0）
+    "PARK_DIP_PCT", "DIP_NOTIONAL_NTD",
     # 資料來源／選股工具
     "HIST_SHARES", "SELECTOR_LOOKBACK_DAYS",
 )

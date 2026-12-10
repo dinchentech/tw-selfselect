@@ -1220,6 +1220,17 @@ def main():
               print(f'⚠️ 休市日曆更新失敗: {_r.stderr[:200]}')
           except Exception as _e:
             print(f'⚠️ 休市日曆更新異常: {_e}')
+        # 2026-12-10（v1.1.65）：更新完順手檢查「今年／明年」有沒有真的抓到休市日。
+        #   實測 2026-12-10：檔案自稱涵蓋 2027、實際一個日期都沒有 ⇒ 2027-01-01（元旦休市）
+        #   被當成交易日 ⇒ D1 判定錯位 ⇒ 1 月的換股會被基準日把關拒絕（整月跳過）。
+        #   這裡只印警告（日曆缺資料不該讓交易停擺），D1 前的硬阻擋在
+        #   `core.selfselect_scheduler.run_if_due()`（會發 TG）。
+        try:
+          from core.trading_calendar import TradingCalendar as _TCH
+          _TCH().warn_if_uncovered([now.year, now.year + 1],
+                                   emit=lambda m: print(f'📅 {m}'))
+        except Exception:
+          pass
       except Exception:
         pass
       _reload_env_config('08:40 熱重載')

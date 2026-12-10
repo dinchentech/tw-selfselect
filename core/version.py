@@ -14,7 +14,8 @@
 > 與本機 `build_info()` 逐位一致）。
 > **v1.1.63 待部署**：停泊**部分釋出**的成本基數修正（`core/park_asset.cost_after_exit()`）
 > ＋修帳工具 `scripts/repair_park_ledger.py`。舊帳本 `780 股／268,323.11` 要跑一次修帳才會好
-> （v1.1.64 修了工具的 `REPAIR` 判讀與護欄，並修好 C 閘門的殘量釋出）。
+> （v1.1.64 修了工具的 `REPAIR` 判讀與護欄，並修好 C 閘門的殘量釋出；v1.1.65 補 2027 交易日曆
+> 並在 D1 前把「日曆缺年份」擋下來）。
 > `deploy_source.sh` 一律由使用者手動執行。
 > ⚠️ `.env` **不隨部署同步**（`deploy_source.sh` 會保留 VM 上既有的 `.env`）⇒ A/C 閘門預設就開，
 > 不需要加任何設定；要關閉才需要在 VM 的 `.env` 加 `PARK_MARKET_FILTER=false` 並重啟容器。
@@ -27,6 +28,21 @@
   依使用者裁定「**非程式本身的變更不要動版號**」**撤回**，程式版本回到 `1.1.3`。
   教材／文件／`.env`／cache／報告 JSON 的變更一律不升版號；只有 `core/`、`scripts/`、`strategies/`、`data/`、`utils/`、
   `selfselect_trader.py` 這類執行期程式的修改才 +1。
+- `1.1.65`（2026-12-10）**交易日曆缺 2027 ⇒ 1 月換股會被整月跳過**（`scripts/update_taiwan_holidays.py`、
+  `core/trading_calendar.py`、`core/selfselect_scheduler.py`、`selfselect_trader.py`）
+  ＋盤中價差的量測工具（`scripts/intraday_gap_analysis.py`）＋停泊回檔加碼的回測旋鈕（`PARK_DIP_PCT`）。
+  ①**日曆缺口（實測）**：`config/taiwan_holidays.json` 的 `_years_fetched` 寫 `[2026, 2027]`，
+  但 `holidays` 只有 2026 的 18 筆、**2027 一個日期都沒有**。`is_trading_day()` 對沒資料的年份退化成
+  「非週末即交易日」⇒ 2027-01-01（五，元旦休市）被當成交易日 ⇒ 1 月 D1 判定成 1/1 ⇒ 選股的
+  「基準日落後」把關拒絕 `--apply`、1/4 早上補跑也被拒 ⇒ **整個月換股被跳過**。
+  ②修法：`fetch_twse_calendar()` 空回傳視為失敗；`save()` 改成**合併**且 `_years_fetched` **由實際日期
+  推導**（結構上不可能再說謊）；新增 `--check`；`TradingCalendar.coverage()／missing_years()／
+  warn_if_uncovered()`；`selfselect_scheduler.run_if_due()` 在缺年份時**不跑**（避免燒掉重試次數）
+  並每日 TG 一次；主程式 08:40 更新完也印一次警告。已補上 2027 全年 19 個休市日（2027-01-04＝D1）。
+  ③`scripts/intraday_gap_analysis.py`：算「當日 09:00–13:25 最佳的 10 分鐘價」相對 13:25 下單價的
+  價差（bp），與來回成本（≈59 bp）比較 ⇒ 回答「值得更勤盯盤嗎」。純分析、不下單。
+  ④回測 `PARK_DIP_PCT`／`DIP_NOTIONAL_NTD`：持股回檔 X% 時用停泊的錢加碼（每個進場週期一次）。
+  測試 `test/test_holiday_calendar_coverage.py`（10 支）、`test/test_intraday_gap_analysis.py`（12 支）。
 - `1.1.64`（2026-12-10）**修帳工具的 `REPAIR` 判讀＋C 閘門殘量釋出**（`scripts/repair_park_ledger.py`、
   `core/park_asset.c_release_allowed()`、`selfselect_trader.py`）。
   ①**工具判讀錯**：`REPAIR` 的 `shares` 欄記的是「**更正後的總股數**」不是增量（12/03 那筆寫 `780`、
@@ -664,7 +680,7 @@ import hashlib
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.64"
+APP_VERSION = "1.1.65"
 
 # ── 建置標記 ─────────────────────────────────────────────────────────────
 # ⚠️ 這裡**不是**「程式啟動時間」。原本 banner 用 `datetime.now()` 當 BUILD_DATE，

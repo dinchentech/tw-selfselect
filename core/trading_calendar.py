@@ -25,6 +25,38 @@ class TradingCalendar:
             self._holidays = set()
             self._makeup_days = set()
 
+    # ── 資料涵蓋範圍（2026-12-10，v1.1.65）────────────────────────────────
+    # 為什麼需要：`is_trading_day()` 對「沒有資料的年份」會退化成「非週末即交易日」。
+    # 實測 2026-12-10：`config/taiwan_holidays.json` 的 `_years_fetched` 寫 `[2026, 2027]`，
+    # 但 2027 **一個日期都沒有** ⇒ 2027-01-01（五，元旦休市）被當成交易日 ⇒
+    # 1 月的 D1 判定錯位（以為 1/1 是第 1 個交易日）⇒ 選股的「基準日落後」把關會拒絕
+    # `--apply` ⇒ **整個月的換股被跳過**（而且只留一行警告）。
+    def coverage(self):
+        """有休市日資料的年份集合（由 `holidays` 的實際日期推導，不看 `_years_fetched`）。"""
+        years = set()
+        for d in getattr(self, "_holidays", set()) or set():
+            y = str(d)[:4]
+            if y.isdigit():
+                years.add(int(y))
+        return years
+
+    def missing_years(self, years):
+        """`years` 之中**沒有資料**的年份（排序後的 list）。"""
+        try:
+            want = {int(y) for y in (years or [])}
+        except (TypeError, ValueError):
+            return []
+        return sorted(want - self.coverage())
+
+    def warn_if_uncovered(self, years, emit=print):
+        """缺年份就印一行（回傳缺少的年份 list；`[]` ＝ 沒問題）。"""
+        missing = self.missing_years(years)
+        if missing:
+            emit(f"⚠️ 交易日曆缺少 {missing} 的休市日 ⇒ 那些年份的假日會被當成交易日"
+                 f"（D1 判定會錯位；請跑 scripts/update_taiwan_holidays.py --years "
+                 f"{' '.join(str(y) for y in missing)}）")
+        return missing
+
     def is_trading_day(self, d):
         ds = d.isoformat() if isinstance(d, date) else d
         if ds in self._makeup_days:

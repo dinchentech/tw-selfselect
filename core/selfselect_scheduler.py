@@ -146,6 +146,25 @@ def pick_window_reason(now, calendar=None):
     return None
 
 
+def calendar_gap_reason(now=None, calendar=None):
+    """D1/D2 要跑選股時，交易日曆是否涵蓋**本月所屬年份** ⇒ 回傳原因字串（`None` ＝ 沒問題）。
+
+    為什麼要擋（2026-12-10，v1.1.65）：日曆缺某年資料時 `is_trading_day()` 退化成
+    「非週末即交易日」⇒ 假日被當成交易日 ⇒ D1 判定錯位 ⇒ 選股會用過期基準日、
+    被 `monthly_selfselect_run.py` 的基準日把關拒絕 `--apply` ⇒ **整個月換股被跳過**。
+    與其让它跑一個註定被拒的選股（還吃掉 `MAX_ATTEMPTS` 的次數），不如先大聲說「日曆缺資料」。
+    """
+    now = now or datetime.now()
+    cal = calendar if calendar is not None else _cal()
+    try:
+        missing = cal.missing_years([now.year])
+    except Exception:
+        return None                      # 日曆本身壞掉 ⇒ 不擋（與既有保守預設一致）
+    if not missing:
+        return None
+    return (f"交易日曆缺少 {missing[0]} 年的休市日 ⇒ 假日會被當成交易日、D1 判定會錯位；"
+            f"請先跑 scripts/update_taiwan_holidays.py --years {missing[0]}")
+
 def month_key(now):
     return now.strftime("%Y-%m")
 
@@ -286,6 +305,19 @@ def run_if_due(now=None, state_path=None, root=None, runner=None, notify=None,
     """主程式每圈呼叫：該跑就跑（含狀態記錄與 TG 通知）→ `{"ran":bool, ...}`。"""
     now = now or datetime.now()
     state = load_state(state_path)
+    _gap = calendar_gap_reason(now, calendar)
+    if _gap:
+        # 缺年份：不跑（跑了也會被基準日把關拒掉、還吃掉重試次數），同一天只通知一次。
+        today = now.strftime("%Y-%m-%d")
+        if notify and state.get("last_calendar_gap_date") != today:
+            try:
+                notify(f"⚠️ *自選股自動選股被擋*\n{escape_md(_gap)}")
+            except Exception:
+                pass
+        if state.get("last_calendar_gap_date") != today:
+            state["last_calendar_gap_date"] = today
+            save_state(state, state_path)
+        return {"ran": False, "blocked": "calendar_gap", "reason": _gap}
     due = should_pick(now, state, calendar)
     if not due:
         return {"ran": False}

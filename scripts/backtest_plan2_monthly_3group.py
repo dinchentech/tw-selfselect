@@ -250,9 +250,17 @@ def _caliber_suffix() -> str:
                        # 2026-12-09（v1.1.62）：盤中成交模型與停損判定單位也要進檔名，
                        # 否則同窗口的 close／next_open／ladder 會互相覆蓋（比照 2026-11-05 的 strat_mode 事故）。
                        exec_model=EXEC_MODEL,
-                       stop_mode=("intraday" if STOP_INTRADAY else "close"))
+                       stop_mode=("intraday" if STOP_INTRADAY else "close"),
+                       park_dip_pct=PARK_DIP_PCT)
 
 STOP_LOSS_PCT = stop_loss_env("STOP_LOSS_PCT", 0.0)
+# ── 停泊資金「回檔加碼」（2026-12-10，v1.1.65；預設 0＝關，不影響任何既有結果）────────
+# 為什麼要有：使用者問「月中是不是該隨時（每 10 分鐘）找進場機會」。實盤月中沒有閒置現金
+#   （5 檔各 ≈20%＋停泊），所以「月中進場」唯一可能的資金來源是**把停泊的錢換成股票**。
+#   這支旋鈕就是那個機制的離線版：持股相對『上次買進價』回檔 ≥ PARK_DIP_PCT% ⇒ 用現金（在引擎裡
+#   現金同時就是被停泊的那筆錢）加碼一次，每個進場週期最多一次，金額上限 DIP_NOTIONAL_NTD。
+PARK_DIP_PCT = float(os.getenv("PARK_DIP_PCT", "0") or 0)
+DIP_NOTIONAL_NTD = float(os.getenv("DIP_NOTIONAL_NTD", "100000"))
 # ── 盤中執行模型（2026-12-09，v1.1.62；預設＝close＝現行行為）────────────────
 # 為什麼：使用者問「日內起伏很大，進出時機能不能改以 10/30 分鐘為一單位」。
 #   本回測用日K OHLC 近似「訊號日 13:25 定案 → 隔日盤中執行」（`EXEC_APPLY=signal` 口徑：
@@ -1066,6 +1074,7 @@ def run_group(gkey, leverage=None):
     _pend_buy = {}       # sid -> {'budget','limit','ref_close','strat'}（EXEC_MODEL!=close 時的隔日買單）
     _pend_sell = {}      # sid -> {'limit','ref_close'}（同上，隔日賣單）
     _EXEC_STATS = {"buy_fill": 0, "buy_miss": 0, "sell_fill": 0, "sell_miss": 0}
+    _DIP_STATS = {"buys": 0, "ntd": 0.0}      # 停泊回檔加碼（PARK_DIP_PCT>0 時才有意義）
     park_prev = [0.0]    # 前一日停泊金額（閒置資金押 IDLE_CASH_ASSET 用）
     _PARK_PREV_DATE = [None]   # 停泊報酬結算所用的前一日（交易日）
     park_hist = {}       # dts -> 當日停泊金額（供報告利用率）
@@ -1324,6 +1333,33 @@ def run_group(gkey, leverage=None):
                     # **進場當下鎖定**（這一輪用來產生買訊的策略）——與實盤買入即鎖定一致
                     positions[sid]["strat"] = _st_today
 
+        # ── 停泊資金「回檔加碼」（PARK_DIP_PCT>0 才作用；預設關）──────────────────
+        # 資金來源＝閒置現金（引擎裡等同「停泊中」的錢）；每個進場週期每檔最多一次。
+        if PARK_DIP_PCT > 0:
+            for sid, _p in list(positions.items()):
+                if _p["shares"] <= 0:
+                    _p.pop("dip_done", None)          # 出場後清旗標，下一次進場可再觸發
+                    continue
+                if _p.get("dip_done") or _p.get("entry", 0.0) <= 0:
+                    continue
+                _px = close_at(sid, dts)
+                if _px <= 0:
+                    continue
+                if _px <= _p["entry"] * (1 - PARK_DIP_PCT / 100.0):
+                    _notional = min(cash, DIP_NOTIONAL_NTD)
+                    if _notional <= 5 or not buy_allowed(dts):
+                        continue
+                    _sh_before = _p["shares"]
+                    _cost_before = _sh_before * _p["entry"]
+                    _bought = buy_cost(_notional, _px)
+                    _p["shares"] = _sh_before + _bought / _px
+                    _p["entry"] = (_cost_before + _notional) / _p["shares"]   # 加權均價
+                    _p["peak"] = max(_p.get("peak", 0.0), _px)
+                    cash -= _notional
+                    _p["dip_done"] = True
+                    _DIP_STATS["buys"] += 1
+                    _DIP_STATS["ntd"] += _notional
+
         # ── 權益紀錄 ──
         curve[dts] = equity(dts)
         _inv = sum(p["shares"] * close_at(sid, dts) for sid, p in positions.items() if p["shares"] > 0)
@@ -1385,7 +1421,9 @@ def run_group(gkey, leverage=None):
             "util_peak_date": (str(_util_peak_d)[:10] if _util_peak_d is not None else None),
             "stop_count": stop_count[0],
             # 2026-12-09（v1.1.62）：盤中成交模型的成效（close 模式下全是 0）
-            "exec_stats": dict(_EXEC_STATS)}
+            "exec_stats": dict(_EXEC_STATS),
+            # 2026-12-10（v1.1.65）：停泊回檔加碼（PARK_DIP_PCT=0 ⇒ buys 0）
+            "dip_stats": dict(_DIP_STATS)}
 
 
 # ── 0050 基準 ───────────────────────────────────────────
@@ -1548,6 +1586,10 @@ def main():
         if STOP_LOSS_PCT > 0:
             _sm = "盤中觸價" if STOP_INTRADAY else "收盤價"
             print(f"  硬停損 −{STOP_LOSS_PCT:g}%（{_sm}判定）：觸發 {res.get('stop_count', 0)} 次")
+        if PARK_DIP_PCT > 0:
+            _ds = res.get("dip_stats") or {}
+            print(f"  停泊回檔加碼（−{PARK_DIP_PCT:g}%／上限 NT${DIP_NOTIONAL_NTD:,.0f}）："
+                  f"{_ds.get('buys', 0)} 次、共 NT${_ds.get('ntd', 0):,.0f}")
         if EXEC_MODEL != "close":
             _es = res.get("exec_stats") or {}
             print(f"  盤中執行模型 {EXEC_MODEL}：買單成交 {_es.get('buy_fill', 0)}／未成交 {_es.get('buy_miss', 0)}"
@@ -1599,6 +1641,7 @@ def main():
            "exec": EXEC, "strat_mode": STRAT_MODE, "swap_mode": SWAP_MODE,
            # 2026-12-09（v1.1.62）：盤中成交模型（close＝現行口徑）
            "exec_model": EXEC_MODEL, "exec_ladder_pct": EXEC_LADDER_PCT,
+           "park_dip_pct": PARK_DIP_PCT, "dip_notional_ntd": DIP_NOTIONAL_NTD,
            "exec_gap_max_pct": EXEC_GAP_MAX_PCT, "stop_intraday": STOP_INTRADAY,
            "overheat_use_per": OH_USE_PER, "lock_at": LOCK_AT,
            "per_miss": _OH_PER_MISS["n"] if OH_USE_PER else 0,
