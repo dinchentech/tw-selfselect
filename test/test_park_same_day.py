@@ -106,11 +106,21 @@ class TestTraderWiring(unittest.TestCase):
         self.assertIn("_live_park_inv_rows()", seg)
         self.assertIn("_day == _today", seg)
 
-    def test_c_gate_skips_when_already_released_today(self):
+    def test_c_gate_finishes_residual_but_still_blocks_rebuy(self):
+        """2026-12-10（v1.1.64）改語意：**釋出**可以同一天再送（把整股規則吃掉的零股殘量賣完），
+        但**買回**仍被「今日已釋出」擋住（11/25 的 churn 防線不變）。
+
+        舊斷言是「C 閘門頭部必須有 `not _park_released_today(sym)`」；12/09 實例顯示那會讓
+        2,780 股只賣掉 2,000、剩 780 股在大盤已跌破年線時整天不再賣（風控只做一半）。
+        """
         seg = self._fn("park_idle_if_due")
         idx = seg.index("依 C 釋出停泊部位")
         head = seg[:idx]
-        self.assertIn("not _park_released_today(sym)", head)
+        self.assertIn("c_release_allowed", head, 'C 閘門要用計次版（殘量要能賣完）')
+        self.assertNotIn("not _park_released_today(sym)", head,
+                         '釋出條件不可以再用「今天賣過就不再賣」')
+        tail = seg[idx:]
+        self.assertIn("_park_released_today(sym)", tail, '「今日已釋出 ⇒ 當天不買回」的閘門必須還在')
 
 
 if __name__ == "__main__":

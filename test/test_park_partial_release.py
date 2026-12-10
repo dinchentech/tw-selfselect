@@ -102,11 +102,40 @@ class TestRepairReplay(unittest.TestCase):
         self.assertEqual(st['shares'], 780)
         self.assertAlmostEqual(st['cost'] / st['shares'], (780 * 96.0 + 2000 * 96.45) / 2780, places=2)
 
-    def test_repair_record_counts_as_buy(self):
-        st = self.mod.replay([{'action': 'REPAIR', 'symbol': '0050', 'shares': 1, 'price': 93.81}],
+    def test_repair_record_is_a_total_not_a_delta(self):
+        """`REPAIR` 的 `shares` 是**更正後的總股數**（12/03 探針那筆寫 780），不是增量。
+
+        12/10 事故：把它當增量 ⇒ 780→1,559（多 779 股），差點寫進帳本。
+        """
+        st = self.mod.replay([{'action': 'BUY', 'symbol': '0050', 'shares': 779, 'price': 96.70},
+                              {'action': 'REPAIR', 'symbol': '0050', 'shares': 780, 'price': 96.6963}],
                              symbol='0050')
-        self.assertEqual((st['shares'], st['repairs']), (1, 1))
-        self.assertAlmostEqual(st['cost'], 93.81, places=2)
+        self.assertEqual(st['shares'], 780, 'REPAIR 是重設，不是 +780')
+        self.assertAlmostEqual(st['cost'], 780 * 96.6963, places=2)
+        self.assertEqual(st['repairs'], 1)
+
+    def test_reconcile_repair_without_price_keeps_cost(self):
+        """`reconcile_pending` 寫的更正記錄 `price=0`：只重設股數，成本不動。"""
+        st = self.mod.replay([{'action': 'BUY', 'symbol': '0050', 'shares': 1000, 'price': 90.0},
+                              {'action': 'REPAIR', 'symbol': '0050', 'shares': 800, 'price': 0.0}],
+                             symbol='0050')
+        self.assertEqual(st['shares'], 800)
+        self.assertAlmostEqual(st['cost'], 90000.0, places=2)
+
+    def test_real_20261210_audit_reproduces_780(self):
+        """12/09 的實際稽核軌跡（券商快照證實當天成交 2,000 股）⇒ 780 股／75,284.90。"""
+        recs = [
+            {'ts': '2026-11-30T13:26:48', 'action': 'BUY', 'symbol': '0050', 'shares': 779, 'price': 96.7},
+            {'ts': '2026-12-03T10:47:15', 'action': 'REPAIR', 'symbol': '0050', 'shares': 780,
+             'price': 96.6963},
+            {'ts': '2026-12-04T13:25:06', 'action': 'BUY', 'symbol': '0050', 'shares': 2000,
+             'price': 96.45},
+            {'ts': '2026-12-09T13:26:10', 'action': 'SELL', 'symbol': '0050', 'shares': 2000,
+             'price': 90.0},
+        ]
+        st = self.mod.replay(recs, symbol='0050')
+        self.assertEqual(st['shares'], 780)
+        self.assertAlmostEqual(st['cost'], 75284.90, places=2)
 
     def test_other_symbols_and_unknown_actions_are_skipped(self):
         recs = [{'action': 'BUY', 'symbol': '2330', 'shares': 10, 'price': 100},
@@ -147,6 +176,41 @@ class TestRepairReplay(unittest.TestCase):
             self.assertEqual(last['action'], 'REPAIR')
             self.assertIn('v1.1.63', last['reason'])
 
+    def test_apply_refuses_share_change_without_force(self):
+        """**股數**要改就得加 --force（成本差異不擋）。這是 12/10 事故缺的那道。"""
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / 'park_position.json'
+            trades = Path(td) / 'park_trades.jsonl'
+            state.write_text(json.dumps({'symbol': '0050', 'shares': 780, 'cost': 268323.11}),
+                             encoding='utf-8')
+            before = state.read_text(encoding='utf-8')
+            trades.write_text(json.dumps({'action': 'BUY', 'symbol': '0050',
+                                          'shares': 1559, 'price': 96.56}) + '\n', encoding='utf-8')
+            rc = self.mod.main(['--state', str(state), '--trades', str(trades), '--apply'])
+            self.assertEqual(rc, 2, '股數要從 780 改成 1,559 ⇒ 必須拒絕')
+            self.assertEqual(state.read_text(encoding='utf-8'), before, '拒絕時不可寫檔')
+            rc = self.mod.main(['--state', str(state), '--trades', str(trades), '--apply', '--force'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(int(json.loads(state.read_text(encoding='utf-8'))['shares']), 1559)
+
+    def test_cost_only_repair_needs_no_force(self):
+        """股數不變、只有成本被修正（本次要修的就是這個）⇒ 直接可寫。"""
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / 'park_position.json'
+            trades = Path(td) / 'park_trades.jsonl'
+            state.write_text(json.dumps({'symbol': '0050', 'shares': 780, 'cost': 268323.11}),
+                             encoding='utf-8')
+            trades.write_text('\n'.join(json.dumps(r) for r in (
+                {'action': 'BUY', 'symbol': '0050', 'shares': 780, 'price': 96.52},
+                {'action': 'BUY', 'symbol': '0050', 'shares': 2000, 'price': 96.45},
+                {'action': 'SELL', 'symbol': '0050', 'shares': 2000, 'price': 90.0})) + '\n',
+                encoding='utf-8')
+            rc = self.mod.main(['--state', str(state), '--trades', str(trades), '--apply'])
+            self.assertEqual(rc, 0)
+            new = json.loads(state.read_text(encoding='utf-8'))
+            self.assertEqual(int(new['shares']), 780)
+            self.assertLess(new['cost'], 76000)
+
     def test_dry_run_changes_nothing(self):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td) / 'park_position.json'
@@ -160,6 +224,46 @@ class TestRepairReplay(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(state.read_text(encoding='utf-8'), before)
             self.assertFalse(list(Path(td).glob('*.bak_*')))
+
+
+class TestCReleaseAllowed(unittest.TestCase):
+    """C 閘門（大盤 < MA200 ⇒ 釋出停泊）要能把**殘量**賣完（2026-12-10，v1.1.64）。"""
+
+    def setUp(self):
+        from core.park_asset import c_release_allowed
+        self.fn = c_release_allowed
+
+    def test_requires_position(self):
+        self.assertFalse(self.fn(0, False, 0))
+
+    def test_only_when_market_below_ma200(self):
+        self.assertTrue(self.fn(780, False, 0))
+        self.assertFalse(self.fn(780, True, 0), '年線之上不釋出（A/C 都不作用）')
+        self.assertFalse(self.fn(780, None, 0), '判斷未知 ⇒ 保守不釋出')
+
+    def test_partial_release_can_continue(self):
+        """12/09 實例：2,780 只賣掉 2,000 ⇒ 剩 780 股必須能再送一次（舊版被 released_today 擋住）。"""
+        self.assertTrue(self.fn(780, False, 1), '還有殘量就要能再賣')
+        self.assertTrue(self.fn(780, False, 2))
+
+    def test_attempt_cap(self):
+        self.assertFalse(self.fn(780, False, 3), '每日上限 3 次，避免失敗重送暴衝')
+        self.assertFalse(self.fn(780, False, 99))
+
+    def test_bad_inputs(self):
+        for args in ((None, False, 0), (780, False, 'x'), ('y', False, 0)):
+            self.assertFalse(self.fn(*args), f'args={args}')
+
+
+class TestCGateWiring(unittest.TestCase):
+
+    def test_gate_uses_counter_not_released_today(self):
+        src = (_ROOT / 'selfselect_trader.py').read_text(encoding='utf-8')
+        idx = src.index('大盤 < MA200 ⇒ 依 C 釋出停泊部位')
+        window = src[max(0, idx - 600):idx + 200]
+        self.assertIn('c_release_allowed', window, 'C 閘門必須用計次版（殘量要能賣完）')
+        self.assertNotIn('_park_released_today(sym)', window,
+                         'release 條件不可以再用「今天賣過就不再賣」；那個守門只留給「買回」閘門')
 
 
 if __name__ == '__main__':

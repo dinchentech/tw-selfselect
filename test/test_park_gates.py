@@ -170,9 +170,23 @@ class TestParkGateSemantics51(unittest.TestCase):
         return _func_source(name)
 
     def test_gate_requires_explicit_verdict(self):
+        """C 閘門只在「明確 False」才釋出（判斷未知不動作）；A 閘門 False/None 都擋。
+
+        2026-12-10（v1.1.64）：C 的條件改成 `c_release_allowed(shares, _park_market_ok(), n)`，
+        「只在 False 才動」搬進純函式（`test_park_partial_release.TestCReleaseAllowed` 有行為測試）
+        ⇒ 這裡改守「接線仍然把 `_park_market_ok()` 的結果交給它」。
+        """
         body = self._src("park_idle_if_due")
-        self.assertIn("_park_market_ok() is False", body, "C 閘門必須只在明確 False 才釋出")
+        self.assertIn("c_release_allowed(int(st.get('shares') or 0), _park_market_ok(),",
+                      body, "C 閘門必須把年線判斷的三態原樣交給 c_release_allowed")
         self.assertIn("_park_market_ok() is not True", body, "A 閘門必須在 False/None 都擋")
+
+    def test_c_release_requires_explicit_false(self):
+        """純函式層面：`market_ok` 不是 False（含 None／True）⇒ 不釋出。"""
+        from core.park_asset import c_release_allowed
+        self.assertFalse(c_release_allowed(780, None, 0), '未知不得動作')
+        self.assertFalse(c_release_allowed(780, True, 0), '年線之上不釋出')
+        self.assertTrue(c_release_allowed(780, False, 0))
 
     def test_release_guard_present(self):
         body = self._src("park_idle_if_due")
@@ -222,34 +236,6 @@ class TestParkReleaseOnBearSource(unittest.TestCase):
     def test_release_message_deduplicated(self):
         """C 的訊息每天只印一次（13:25–13:30 每 60 秒一圈）。"""
         self.assertIn("_park_notice_once('c_release')", self.body)
-
-
-class TestParkGateSemantics51(unittest.TestCase):
-    """v1.1.51：未知不得動作、當日已釋出不買回、訊息多槽去重、pending 佇列。"""
-
-    def _src(self, name):
-        return _func_source(name)
-
-    def test_gate_requires_explicit_verdict(self):
-        body = self._src("park_idle_if_due")
-        self.assertIn("_park_market_ok() is False", body, "C 閘門必須只在明確 False 才釋出")
-        self.assertIn("_park_market_ok() is not True", body, "A 閘門必須在 False/None 都擋")
-
-    def test_release_guard_present(self):
-        body = self._src("park_idle_if_due")
-        self.assertIn("_park_released_today(", body, "當日已釋出 ⇒ 當天不買回")
-
-    def test_notice_dedupe_is_multislot(self):
-        body = self._src("park_idle_if_due")
-        self.assertIn("_park_notice_once(", body)
-        self.assertNotIn("should_emit_idle_notice(_park_gate_state", body,
-                         "單槽去重會在不同 key 之間互相踩掉（11/25 每圈重印）")
-
-    def test_pending_queue_used_at_booking(self):
-        for fn in ("park_idle_if_due", "park_release_all"):
-            seg = self._src(fn)
-            self.assertIn("pending_verifies", seg, f"{fn} 必須把待對帳寫進佇列")
-        self.assertIn("pending_verifies", self._src("_reconcile_park_pending"))
 
 
 if __name__ == "__main__":

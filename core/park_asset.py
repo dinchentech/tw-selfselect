@@ -139,6 +139,32 @@ def release_shares(need_cash: float, price: float, held_shares: int) -> int:
     return max(0, min(held, need))
 
 
+def c_release_allowed(shares, market_ok, tries_today=0, max_tries=3) -> bool:
+    """C 閘門（大盤 < MA200 ⇒ 釋出停泊部位）**是否還該再送一次**。
+
+    為什麼不是「今天釋出過就不再釋出」（2026-12-10 實例，v1.1.64）：
+    釋出受整股規則限制——持有 2,780 股時一次只送得出去 2,000 股（`core.lots.sell_lot_qty`），
+    剩 780 股零股「留待下一輪」。但舊條件用 `released_today()`（當天有任何 SELL 就 False）
+    ⇒ 大盤已經跌破年線，剩下的 780 股卻**整天不再釋出**，風控（C）等於只做了一半。
+
+    規則：還有持股、`market_ok is False`（確定在年線下）、今天送單次數未達 `max_tries`
+    ⇒ 允許再送（殘量走盤中零股）。`market_ok` 三態：True（年線上，不釋出）／False（跌破）／
+    `None`（判斷未知 ⇒ **不釋出**，與 A 閘門的保守預設一致）。
+    上限存在的理由：避免「送單失敗 → 每圈重送」暴衝；5 分鐘冷卻（`last_park_ts`）是第二層。
+    """
+    try:
+        sh = int(shares or 0)
+        n = int(tries_today or 0)
+        cap = max(0, int(max_tries))
+    except (TypeError, ValueError):
+        return False
+    if sh <= 0:
+        return False
+    if market_ok is not False:
+        return False
+    return n < cap
+
+
 def cost_after_exit(cost, shares_before, shares_after) -> float:
     """停泊部位賣出後的**剩餘成本**（按賣掉的比例扣，不是整包留著）。
 

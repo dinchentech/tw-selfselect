@@ -630,6 +630,13 @@ def main():
       print(f'⚠️ 停泊：當日釋出判定異常（{_e}）⇒ 本輪不阻擋')
       return False
 
+  def _park_release_tries_today():
+    """今天已送出幾次 C 閘門的停泊釋出（跨日自動歸零）。"""
+    today = datetime.now().strftime('%Y-%m-%d')
+    if _park_release_tries.get('date') != today:
+      _park_release_tries.update({'date': today, 'n': 0})
+    return _park_release_tries
+
   def _park_notice_once(key):
     """停泊診斷訊息去重：**每個 key 每天各印一次**（2026-11-25，v1.1.51）。
 
@@ -846,10 +853,12 @@ def main():
       # 名單還沒建倉、但手上抱著停泊部位而大盤轉壞時，一樣應該先變現（現金優先）。
       # 釋出成功後 shares=0 ⇒ 之後每圈自然落到 A（不再買回）；釋出失敗則寫 `last_park_ts` 冷卻 5 分鐘，
       # 避免每 60 秒重送（與買進路徑的失敗處理同一套）。
-      if (int(st.get('shares') or 0) > 0) and (_park_market_ok() is False) \
-         and (not _park_released_today(sym)):
+      from core.park_asset import c_release_allowed as _c_release_allowed
+      _c_tries = _park_release_tries_today()
+      if _c_release_allowed(int(st.get('shares') or 0), _park_market_ok(), _c_tries['n']):
         if _park_notice_once('c_release'):
           print(f'🅿️ 大盤 < MA200 ⇒ 依 C 釋出停泊部位（{int(st.get("shares") or 0)} 股），留現金')
+        _c_tries['n'] += 1
         _rel = park_release_all('大盤跌破年線 ⇒ 停泊部位釋出、留現金')
         if _rel <= 0:
           try:
@@ -1130,6 +1139,10 @@ def main():
   _stop_bucket_seen = {}
   _snap_bucket_seen = {}
   _bar_day = {'day': None}
+  # ── C 閘門的「今天已送幾次釋出」（2026-12-10，v1.1.64）───────────────────
+  #   舊條件用「今天有 SELL 就不再釋出」⇒ 整股規則造成的**部分釋出**（2,780 只送得出去 2,000）
+  #   會讓剩下的 780 股在大盤跌破年線後整天不再賣（12/09 實例）。改成計次上限。
+  _park_release_tries = {'date': None, 'n': 0}
 
   def _reload_env_config(reason):
       """重新載入 `.env` 並把 PORTFOLIO_CONFIG 換成新的一份（新標的順手初始化日K）。

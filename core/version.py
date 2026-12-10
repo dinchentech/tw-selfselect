@@ -13,7 +13,8 @@
 > （banner `v1.1.62｜build 2026-12-09 22:14:04｜71c7e8ad`，12/10 08:01 啟動時由使用者貼的 VM log 核對，
 > 與本機 `build_info()` 逐位一致）。
 > **v1.1.63 待部署**：停泊**部分釋出**的成本基數修正（`core/park_asset.cost_after_exit()`）
-> ＋修帳工具 `scripts/repair_park_ledger.py`。舊帳本 `780 股／268,323.11` 要跑一次修帳才會好。
+> ＋修帳工具 `scripts/repair_park_ledger.py`。舊帳本 `780 股／268,323.11` 要跑一次修帳才會好
+> （v1.1.64 修了工具的 `REPAIR` 判讀與護欄，並修好 C 閘門的殘量釋出）。
 > `deploy_source.sh` 一律由使用者手動執行。
 > ⚠️ `.env` **不隨部署同步**（`deploy_source.sh` 會保留 VM 上既有的 `.env`）⇒ A/C 閘門預設就開，
 > 不需要加任何設定；要關閉才需要在 VM 的 `.env` 加 `PARK_MARKET_FILTER=false` 並重啟容器。
@@ -26,6 +27,20 @@
   依使用者裁定「**非程式本身的變更不要動版號**」**撤回**，程式版本回到 `1.1.3`。
   教材／文件／`.env`／cache／報告 JSON 的變更一律不升版號；只有 `core/`、`scripts/`、`strategies/`、`data/`、`utils/`、
   `selfselect_trader.py` 這類執行期程式的修改才 +1。
+- `1.1.64`（2026-12-10）**修帳工具的 `REPAIR` 判讀＋C 閘門殘量釋出**（`scripts/repair_park_ledger.py`、
+  `core/park_asset.c_release_allowed()`、`selfselect_trader.py`）。
+  ①**工具判讀錯**：`REPAIR` 的 `shares` 欄記的是「**更正後的總股數**」不是增量（12/03 那筆寫 `780`、
+  `reconcile_pending` 的更正也是這樣），v1.1.63 的重放把它當「+780 股」⇒ 780 被算成 **1,559**。
+  修法：`price>0` ⇒ `shares=總股數、cost=shares×price`；`price<=0` ⇒ 只重設股數、成本不動。
+  ②**護欄**：只要重放會**改動股數**就拒絕寫入（要 `--force`）；成本差異只印幅度（本次要修的正是成本）。
+  理由：股數偏多會送出超過庫存的賣單（12/02 的 2603 同型），成本偏保守則不會害人。
+  ③**C 閘門只賣一半**：`park_release_all()` 依整股規則在 2,780 股時只送得出去 2,000
+  （剩 780 零股「留待下一輪」），而舊條件用「今天有 SELL 就不再釋出」⇒ 大盤已跌破年線，
+  剩的 780 股**整天不再賣**（12/09 實例）。改用 `c_release_allowed(shares, market_ok, tries_today)`
+  ＝還有持股＋確定在年線下＋今日未達 3 次就再送（殘量走盤中零股）；「賣掉又買回」的守門不動。
+  ④**定案數字**（券商快照證實）：12/09 13:25/13:26 成交 2×1,000 股（90.30／90.00、均價 90.15）
+  ⇒ 2,780−2,000＝**780 股**，帳本股數本來就對，**只有成本要修成 75,284.90（均價 96.5191）**；
+  已實現約 −12,738（另手續費 256＋稅 540）。測試 `test/test_park_partial_release.py` 23 支。
 - `1.1.63`（2026-12-10）**停泊「部分釋出」的成本基數修正**（`core/park_asset.cost_after_exit()`、
   `selfselect_trader.park_release_all()`）＋修帳工具 `scripts/repair_park_ledger.py`。
   12/10 的停泊狀態訊號：「0050 780 股 @ 均價 344.00（現價 91.10）損益 −197,265（−73.52%）」——
@@ -649,7 +664,7 @@ import hashlib
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.63"
+APP_VERSION = "1.1.64"
 
 # ── 建置標記 ─────────────────────────────────────────────────────────────
 # ⚠️ 這裡**不是**「程式啟動時間」。原本 banner 用 `datetime.now()` 當 BUILD_DATE，

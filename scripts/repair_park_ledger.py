@@ -33,6 +33,7 @@ v1.1.63 起新單會按比例扣（`core.park_asset.cost_after_exit()`），但*
 ```bash
 python3 scripts/repair_park_ledger.py                  # dry-run：只印差異
 python3 scripts/repair_park_ledger.py --apply          # 真的修（會先備份）
+python3 scripts/repair_park_ledger.py --apply --force  # 差距 >5% 仍要寫（確認過稽核軌跡才用）
 ```
 
 建議在**開盤前（09:00 前）或收盤後（13:35 後）**跑，避免與主程式同一時間寫同一個檔。
@@ -73,8 +74,14 @@ def replay(records, symbol="", start_shares=0, start_cost=0.0):
     """重放停泊交易，回傳 `{'shares', 'cost', 'buys', 'sells', 'repairs', 'skipped', 'notes'}`。
 
     口徑（與主程式記帳一致）：
-    - `BUY`／`REPAIR`：`shares += qty`、`cost += qty × price`
+    - `BUY`：`shares += qty`、`cost += qty × price`
     - `SELL`：按**當時的均價**扣 `qty × (cost/shares)`（＝`core.park_asset.cost_after_exit()` 的比例法）
+    - `REPAIR`：**`shares` 欄記的是「更正後的總股數」，不是增量**（三個寫入者都是這樣，
+      見 `selfselect_trader.py` 的 `reconcile_pending` 更正與 12/03 的探針補記），再分兩種：
+        · `price > 0`（附均價）⇒ `shares = shares_欄`、`cost = shares × price`
+        · `price <= 0`（成交更正，沒有均價）⇒ `shares = shares_欄`、**成本不動**
+      ⚠️ 2026-12-10 的教訓：把 `REPAIR` 當增量會把 12/03 那筆「總股數 780」加成 +780 股，
+      重放結果從正確的 780 變成 1,559（多 779 股），差一點就寫進帳本。
     - 其他 action、股數或價格不合理 ⇒ 計入 `skipped`（不猜語意）
     """
     sym = str(symbol or "")
@@ -98,13 +105,24 @@ def replay(records, symbol="", start_shares=0, start_cost=0.0):
             px = float(rec.get("price") or 0.0)
         except (TypeError, ValueError):
             qty, px = 0, 0.0
-        if act in ("BUY", "REPAIR"):
+        if act == "BUY":
             if qty <= 0 or px <= 0:
                 st["skipped"] += 1
                 continue
             st["shares"] += qty
             st["cost"] = round(st["cost"] + qty * px, 2)
-            st["buys" if act == "BUY" else "repairs"] += 1
+            st["buys"] += 1
+        elif act == "REPAIR":
+            # `shares` 是「更正後的總股數」（不是增量）⇒ 直接重設，見上方 docstring。
+            if qty < 0:
+                st["skipped"] += 1
+                continue
+            st["shares"] = qty
+            if px > 0:
+                st["cost"] = round(qty * px, 2)
+            elif qty <= 0:
+                st["cost"] = 0.0
+            st["repairs"] += 1
         elif act == "SELL":
             if qty <= 0:
                 st["skipped"] += 1
@@ -163,6 +181,18 @@ def main(argv=None):
         print("✅ 已經一致，不需要修")
         return 0
     print(f"❗ 差異：股數 {cur_sh - rep['shares']:+d} 股、成本 {cur_cost - rep['cost']:+,.2f} 元")
+    # ── 護欄（2026-12-10 v1.1.64；12/10 事故就是少了這道）─────────────────────
+    # **股數一改就要人確認**：這支工具存在的原因是「成本算錯」，不是「股數算錯」。
+    # 12/10 的錯誤執行把 780 改成 1,559（多 779 股）——股數偏多會讓停泊釋出送出
+    # 超過庫存的委託（12/02 的 2603 就是這種形狀），所以股數有任何差異都要求 `--force`。
+    # 成本差異則印出幅度供人判斷（本次要修的正是 −72% 的成本錯帳），不擋。
+    _force = "--force" in argv
+    _sh_diff = int(rep["shares"]) - cur_sh
+    if (not _force) and _sh_diff != 0:
+        print(f"⛔ 重放會把股數從 {cur_sh:,} 改成 {int(rep['shares']):,}（{_sh_diff:+,} 股）⇒ 不寫入。")
+        print("   先確認：①稽核軌跡沒有缺漏 ②券商實際庫存支持這個數字（快照只回當日未交割，"
+              "多半不夠）③上面「重放結果」符合預期；確定無誤再加 --force。")
+        return 2
     if not apply:
         print("\n（dry-run）要真的修請加 --apply；修正後會是 "
               f"{rep['shares']:,} 股／成本 {rep['cost']:,.2f}")
