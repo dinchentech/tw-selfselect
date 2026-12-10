@@ -783,7 +783,18 @@ def main():
       _pvs = [x for x in (st.get('pending_verifies') or []) if isinstance(x, dict)]
       if _pv:
         _pvs.append(_pv)
-      _ss({'symbol': sym, 'shares': left, 'cost': (0.0 if left == 0 else float(st.get('cost') or 0.0)),
+      # 2026-12-10（v1.1.63）：**部分釋出**要按比例扣成本。
+      #   整股規則會吃掉餘數（2,780 股只送得出去 2,000 ⇒ 剩 780 零股），舊寫法
+      #   「left==0 才歸零、否則整包成本留著」會讓 780 股背著 2,780 股的成本
+      #   （均價 96.52 → 顯示 344.00、損益 −73.52%；`cash_available()` 也多扣約 19.3 萬）。
+      #   見 core/park_asset.cost_after_exit()。
+      from core.park_asset import cost_after_exit as _cost_after_exit
+      _cost_old = float(st.get('cost') or 0.0)
+      _cost_new = _cost_after_exit(_cost_old, sh, left)
+      if left > 0 and abs(_cost_new - _cost_old) >= 0.01:
+        print(f'🅿️ 停泊釋出 {sym} 部分成交：剩 {left}/{sh} 股 ⇒ 成本依比例 '
+              f'{_cost_old:,.2f} → {_cost_new:,.2f}（均價 {_cost_new / left:.2f}）')
+      _ss({'symbol': sym, 'shares': left, 'cost': _cost_new,
            'opened': None if left == 0 else st.get('opened'),
            'updated': datetime.now().strftime('%Y-%m-%dT%H:%M:%S'), 'last_park_ts': st.get('last_park_ts'),
            'pending_verifies': _pvs})

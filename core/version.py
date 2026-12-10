@@ -9,10 +9,11 @@
 
 ## 版本沿革
 
-> **線上部署狀態（2026-12-09 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.61**
-> （banner `build 2026-12-04 20:13:43／指紋 c524fb4a`，已由 12/07 的 VM log 逐位核對）。
-> **v1.1.62 待部署**：盤中「每 N 分鐘一單位」的停損判定（`core/bar_clock.py`＋`core/live_stop.py`）
-> ＋回測的執行模型（`EXEC_MODEL`／`STOP_INTRADAY`）。**預設值全部等於舊行為**，換版不動倉位。
+> **線上部署狀態（2026-12-10 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.62**
+> （banner `v1.1.62｜build 2026-12-09 22:14:04｜71c7e8ad`，12/10 08:01 啟動時由使用者貼的 VM log 核對，
+> 與本機 `build_info()` 逐位一致）。
+> **v1.1.63 待部署**：停泊**部分釋出**的成本基數修正（`core/park_asset.cost_after_exit()`）
+> ＋修帳工具 `scripts/repair_park_ledger.py`。舊帳本 `780 股／268,323.11` 要跑一次修帳才會好。
 > `deploy_source.sh` 一律由使用者手動執行。
 > ⚠️ `.env` **不隨部署同步**（`deploy_source.sh` 會保留 VM 上既有的 `.env`）⇒ A/C 閘門預設就開，
 > 不需要加任何設定；要關閉才需要在 VM 的 `.env` 加 `PARK_MARKET_FILTER=false` 並重啟容器。
@@ -25,6 +26,19 @@
   依使用者裁定「**非程式本身的變更不要動版號**」**撤回**，程式版本回到 `1.1.3`。
   教材／文件／`.env`／cache／報告 JSON 的變更一律不升版號；只有 `core/`、`scripts/`、`strategies/`、`data/`、`utils/`、
   `selfselect_trader.py` 這類執行期程式的修改才 +1。
+- `1.1.63`（2026-12-10）**停泊「部分釋出」的成本基數修正**（`core/park_asset.cost_after_exit()`、
+  `selfselect_trader.park_release_all()`）＋修帳工具 `scripts/repair_park_ledger.py`。
+  12/10 的停泊狀態訊號：「0050 780 股 @ 均價 344.00（現價 91.10）損益 −197,265（−73.52%）」——
+  **那不是行情，是帳算錯**：12/04 買進 2,000 股後帳本是 2,780 股／成本 268,323.11（均價 96.52），
+  之後某天釋出時依整股規則（`core.lots.sell_lot_qty`：2,780 股只送得出去 2,000）**只賣掉 2,000 股**、
+  剩 780 股零股，而舊版 `park_release_all()` 只在「全部賣完」時把成本歸零、**部分釋出時整包成本留著**
+  ⇒ 780 股背著 2,780 股的成本。影響：①均價／損益顯示錯（真值均價 96.52、780 股損益約 −4,200）；
+  ②`cash_available()` 把 26.8 萬當成「已停泊成本」在扣 ⇒ **可用現金低估約 19.3 萬**；
+  ③之後若再停泊買進，新成本會疊加在錯誤基數上（錯誤固化）。股數一路正確 ⇒ 交易安全未受影響。
+  修法：`cost_after_exit(cost, shares_before, shares_after)`＝`cost × after / before`（賣光歸零、
+  壞值回 0），釋出時一併印出「成本依比例 …」一行；`scripts/repair_park_ledger.py` 用
+  `logs/park_trades.jsonl` 重放重算（預設 dry-run、`--apply` 先備份＋追加 REPAIR 紀錄）。
+  測試 `test/test_park_partial_release.py` 13 支（純函式／來源守門／重放／apply 備份／dry-run 不動檔）。
 - `1.1.62`（2026-12-09）**盤中「每 N 分鐘一單位」的停損判定**（`core/bar_clock.py`、`core/live_stop.py`、
   `selfselect_trader.py`）＋回測的執行模型（`core/backtest_rules.py`、`scripts/backtest_plan2_monthly_3group.py`）。
   使用者原話：「當日之內可不可以改以每 10 分鐘或半小時為一單位，因為一日內的起伏也很大？」
@@ -635,7 +649,7 @@ import hashlib
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.62"
+APP_VERSION = "1.1.63"
 
 # ── 建置標記 ─────────────────────────────────────────────────────────────
 # ⚠️ 這裡**不是**「程式啟動時間」。原本 banner 用 `datetime.now()` 當 BUILD_DATE，

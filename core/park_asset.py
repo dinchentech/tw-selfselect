@@ -139,6 +139,34 @@ def release_shares(need_cash: float, price: float, held_shares: int) -> int:
     return max(0, min(held, need))
 
 
+def cost_after_exit(cost, shares_before, shares_after) -> float:
+    """停泊部位賣出後的**剩餘成本**（按賣掉的比例扣，不是整包留著）。
+
+    為什麼要有（2026-12-10 實例，v1.1.63）：停泊 0050 有 2,780 股，依整股規則
+    （`core.lots.sell_lot_qty`：餘數 ≥500 進位、但不得超過持有）**只送得出去 2,000 股**，
+    剩 780 股零股留待下一輪。舊版 `park_release_all()` 只在「全部賣完」時把成本歸零、
+    部分釋出時整包成本留著 ⇒ 帳本變成 `780 股／268,323.11 元`：
+
+    - 停泊狀態顯示「均價 344.00、損益 −73.52%」（真的均價 96.52、損益約 −4,200）
+    - `cash_available()` 把 26.8 萬當成「已停泊成本」在扣 ⇒ **可用現金低估約 19.3 萬**
+    - 之後若再停泊買進，新成本會疊加在這個錯誤基數上（錯誤被固化）
+
+    口徑：成本與股數同比例縮減（剩幾股就背幾股的成本），四捨五入到分。
+    賣光（`shares_after <= 0`）或任何輸入不合理 ⇒ `0.0`（不留殘值卡住現金估算）。
+    """
+    try:
+        c = float(cost)
+        before = float(shares_before)
+        after = float(shares_after)
+    except (TypeError, ValueError):
+        return 0.0
+    if c <= 0 or before <= 0 or after <= 0:
+        return 0.0
+    if after >= before:
+        return round(c, 2)          # 沒有減少（例如只補記了成交）⇒ 成本不動
+    return round(c * after / before, 2)
+
+
 def is_build_attempted(symbol: str, holdings: dict, filled: dict,
                        attempted: dict, today: str) -> bool:
     """這一檔是否「本月建倉已處理」：已持有、已買過、**或今天嘗試買過但沒成交**。
