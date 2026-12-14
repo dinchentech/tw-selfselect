@@ -175,11 +175,20 @@ class TestParkGateSemantics51(unittest.TestCase):
         2026-12-10（v1.1.64）：C 的條件改成 `c_release_allowed(shares, _park_market_ok(), n)`，
         「只在 False 才動」搬進純函式（`test_park_partial_release.TestCReleaseAllowed` 有行為測試）
         ⇒ 這裡改守「接線仍然把 `_park_market_ok()` 的結果交給它」。
+
+        2026-12-14（v1.1.66）：A 閘門先取一次三態 `_mk`，再把「確定跌破（False）」與
+        「查不到（None）」分成兩種訊息 ⇒ 這裡除了一樣要守 False/None 都擋，還要守兩句話都在
+        （否則又會退回「兩種都說未知」的誤導版）。
         """
         body = self._src("park_idle_if_due")
         self.assertIn("c_release_allowed(int(st.get('shares') or 0), _park_market_ok(),",
                       body, "C 閘門必須把年線判斷的三態原樣交給 c_release_allowed")
-        self.assertIn("_park_market_ok() is not True", body, "A 閘門必須在 False/None 都擋")
+        self.assertIn("_mk = (_park_market_ok() if (_code == 'market') else None)", body,
+                      "A 閘門必須先取一次年線判斷的三態")
+        self.assertIn("((_code == 'market') and (_mk is not True))", body,
+                      "A 閘門必須在 False/None 都擋")
+        self.assertIn("大盤跌破年線（即時指數 < MA200）", body, "False（確定跌破）要有專屬訊息")
+        self.assertIn("大盤年線判斷查不到（今日即時指數取不到）", body, "None（查不到）要有專屬訊息")
 
     def test_c_release_requires_explicit_false(self):
         """純函式層面：`market_ok` 不是 False（含 None／True）⇒ 不釋出。"""

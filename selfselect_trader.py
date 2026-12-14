@@ -886,10 +886,20 @@ def main():
       # B：當天有自選股賣出成交 ⇒ 當天不停泊（回款留現金，下一個交易日再評估、仍要過 A）
       # 兩道都在「名單已建倉完成」之後、算 idle 之前；SKIP 不寫 last_park_ts（下一圈仍會重判），
       # 但訊息每天每檔只印一次（同 `_park_cash_short_state` 的去重機制）。
-      for (_code, _why) in (('market', '大盤 < MA200／年線判斷未知 ⇒ 依 A 留現金、不停泊'),
+      # ⚠️ 2026-12-14（v1.1.66）：A 閘門的 **False／None 要分開講**。舊版兩種都印「年線判斷未知」，
+      #   VM 12/14 的 log 就出現同一秒的自相矛盾：上一行「📉 大盤過濾（停泊·即時）：指數 36,959 <
+      #   MA200 38,560，留現金」（確定跌破），下一行卻是「大盤 < MA200／年線判斷未知」。
+      #   判斷結果（False ⇒ 留現金）一直是對的、單也一樣沒送 ⇒ **錯的只有文字**，所以這裡只拆訊息、
+      #   不動條件：`False` 與 `None` 仍然一律擋（保守），去重 key 仍用 `market`（不新增槽位，
+      #   隔天照樣會再印；`None` 只在 MIS 掛掉那類情況出現，見 v1.1.51 事故）。
+      for (_code, _why) in (('market', None),
                             ('sold', '今日有自選股賣出 ⇒ 依 B 延後到下一個交易日再評估'),
                             ('released', '今日已釋出停泊部位 ⇒ 當天不買回（避免同價來回 churn）')):
-        if (_code == 'market' and _park_market_ok() is not True) or \
+        _mk = (_park_market_ok() if (_code == 'market') else None)   # 三態：True／False／None
+        if (_code == 'market') and (_mk is not True):
+          _why = ('大盤跌破年線（即時指數 < MA200）⇒ 依 A 留現金、不停泊' if (_mk is False) else
+                  '大盤年線判斷查不到（今日即時指數取不到）⇒ 依 A 留現金、不停泊')
+        if ((_code == 'market') and (_mk is not True)) or \
            (_code == 'sold' and _park_sold_today(sym)) or \
            (_code == 'released' and _park_released_today(sym)):
           if _park_notice_once(f'park_gate:{sym}:{_code}'):

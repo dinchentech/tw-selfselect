@@ -9,14 +9,11 @@
 
 ## 版本沿革
 
-> **線上部署狀態（2026-12-10 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.62**
-> （banner `v1.1.62｜build 2026-12-09 22:14:04｜71c7e8ad`，12/10 08:01 啟動時由使用者貼的 VM log 核對，
+> **線上部署狀態（2026-12-14 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.65**
+> （banner `v1.1.65｜build 2026-12-10 23:36:54｜bc73f25a`，12/14 16:07:40 啟動時由使用者貼的 VM log 核對，
 > 與本機 `build_info()` 逐位一致）。
-> **v1.1.63 待部署**：停泊**部分釋出**的成本基數修正（`core/park_asset.cost_after_exit()`）
-> ＋修帳工具 `scripts/repair_park_ledger.py`。舊帳本 `780 股／268,323.11` 要跑一次修帳才會好
-> （v1.1.64 修了工具的 `REPAIR` 判讀與護欄，並修好 C 閘門的殘量釋出；v1.1.65 補 2027 交易日曆
-> 並在 D1 前把「日曆缺年份」擋下來）。
-> `deploy_source.sh` 一律由使用者手動執行。
+> **v1.1.66 待部署**：停泊 A 閘門的訊息三態拆分（`selfselect_trader.park_idle_if_due`）——純字串、
+> 不動任何判斷。`deploy_source.sh` 一律由使用者手動執行。
 > ⚠️ `.env` **不隨部署同步**（`deploy_source.sh` 會保留 VM 上既有的 `.env`）⇒ A/C 閘門預設就開，
 > 不需要加任何設定；要關閉才需要在 VM 的 `.env` 加 `PARK_MARKET_FILTER=false` 並重啟容器。
 
@@ -28,6 +25,14 @@
   依使用者裁定「**非程式本身的變更不要動版號**」**撤回**，程式版本回到 `1.1.3`。
   教材／文件／`.env`／cache／報告 JSON 的變更一律不升版號；只有 `core/`、`scripts/`、`strategies/`、`data/`、`utils/`、
   `selfselect_trader.py` 這類執行期程式的修改才 +1。
+- `1.1.66`（2026-12-14）**停泊 A 閘門的訊息三態拆分**（`selfselect_trader.park_idle_if_due`）。
+  12/14 的 VM log 出現同一秒的自相矛盾：`📉 大盤過濾（停泊·即時）：指數 36,959 < MA200 38,560，留現金`
+  下一行卻是 `🅿️ 大盤 < MA200／年線判斷未知 ⇒ 依 A 留現金、不停泊`。根因：閘門的 `_why` 是**寫死的字串**，
+  而條件 `_park_market_ok() is not True` 把 **False（確定跌破）** 與 **None（今天取不到即時指數）** 併成同一條。
+  **判斷結果一直是對的**（兩種都留現金、單一樣沒送）、帳務無影響 ⇒ 本次只拆訊息：先取一次三態 `_mk`，
+  `False` ⇒「大盤跌破年線（即時指數 < MA200）」、`None` ⇒「大盤年線判斷查不到（今日即時指數取不到）」；
+  條件仍為 `_mk is not True`（False/None 都擋）、去重 key 仍用 `park_gate:<sym>:market`（不新增槽位）。
+  測試：`test/test_park_gates.py::test_gate_requires_explicit_verdict` 改守「先取三態＋兩種訊息都在」。
 - `1.1.65`（2026-12-10）**交易日曆缺 2027 ⇒ 1 月換股會被整月跳過**（`scripts/update_taiwan_holidays.py`、
   `core/trading_calendar.py`、`core/selfselect_scheduler.py`、`selfselect_trader.py`）
   ＋盤中價差的量測工具（`scripts/intraday_gap_analysis.py`）＋停泊回檔加碼的回測旋鈕（`PARK_DIP_PCT`）。
@@ -680,7 +685,7 @@ import hashlib
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.65"
+APP_VERSION = "1.1.66"
 
 # ── 建置標記 ─────────────────────────────────────────────────────────────
 # ⚠️ 這裡**不是**「程式啟動時間」。原本 banner 用 `datetime.now()` 當 BUILD_DATE，
