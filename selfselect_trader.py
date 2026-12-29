@@ -775,6 +775,13 @@ def main():
       #    （`reconcile_order_qty`），與一般買進（1249 行）同一口徑。
       _unknown = (filled is None)
       done = int(reconcile_order_qty(_send, ret) if _unknown else (filled or 0))
+      # 2026-12-23（v1.1.67）：**券商回報 0 成交**（`filled == 0`）⇒ 不動帳本、不記流水、不發 TG。
+      #   舊版走不到這裡（「查不到」與「0 成交」都被當成「依送單股數記帳」），現在撤單回報
+      #   帶著委託明細的 `mat_qty_share`，這條路第一次可達 ⇒ 照原樣會記一筆 0 股的 SELL 流水
+      #   與「賣出 0 股」的 TG，純噪音；回 0 讓上層寫 `last_park_ts` 冷卻 5 分鐘再試（C 閘門當天最多 3 次）。
+      if done <= 0:
+        print(f'⚠️ 停泊釋出 {sym} 未成交（券商回報 0 股）⇒ 帳本不動、不記流水，等下一個訊號')
+        return 0.0
       if done != int(sh):
         print(f'⚠️ 停泊釋出 {sym} 記帳股數依實際送單：{int(sh)} → {done} 股'
               f'（殘留 {max(0, int(sh) - done)} 股）')
@@ -1477,11 +1484,26 @@ def main():
             _snap_bucket_seen[symbol] = _snap_key
             if _stop_px and _stop_px > 0:
               try:
+                # ── px_source（2026-12-29，v1.1.68）──────────────────────────
+                # `_stop_px` 可能是**成形價**（玉山沒成交價 ⇒ MIS 最佳買賣價中價），
+                #   不是成交價（12/29 09:00 的 2207 `px=561` 就是中價）。事後算「盤中最好價」
+                #   把中價當成交價會高估價差 ⇒ 這一格要標來源，分析端（
+                #   `scripts/intraday_gap_analysis.py`）把非成交價排除。
+                #   來源取自玉山 provider 的 `quote_source()`；非玉山 broker／取不到 ⇒ 'esun_last'。
+                #   報價拿不到、改用「今天的分鐘K收盤」時標 'minute_close'（那是真成交價）。
+                _px_src = 'minute_close'
+                if (px_now and px_now > 0):
+                  try:
+                    from data.esun_provider import quote_source as _qsrc
+                    _px_src = _qsrc(symbol)
+                  except Exception:
+                    _px_src = 'esun_last'
                 with open('logs/intraday_buckets.jsonl', 'a', encoding='utf-8') as _bf:
                   _bf.write(json.dumps({'ts': now.strftime('%Y-%m-%dT%H:%M:%S'),
                                         'date': today_str, 'symbol': symbol,
                                         'bucket': (_snap_key or [None, None])[1],
                                         'interval_min': _snap_min, 'px': round(_stop_px, 2),
+                                        'px_source': _px_src,
                                         'strategy': cfg['strategy']}, ensure_ascii=False) + '\n')
               except Exception as _bfe:
                 print(f'⚠️ {symbol} 盤中快照寫入失敗（不影響交易）：{_bfe}')

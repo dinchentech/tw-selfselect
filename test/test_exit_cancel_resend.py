@@ -38,12 +38,13 @@ class FakeBroker:
     """最小可用的 broker 替身：成交量回報可腳本化、取消可設定成功／失敗。"""
 
     def __init__(self, price=100.0, fills=None, cancel_ok=True, cancel_reason="取消被拒",
-                 inventories=None, supports_price_kw=True):
+                 inventories=None, supports_price_kw=True, cancel_filled=None):
         self.price = price
         self._fills = list(fills or [])
         self.cancel_ok = cancel_ok
         self.cancel_reason = cancel_reason
         self.inventories = inventories
+        self.cancel_filled = cancel_filled      # 撤單回報的 `filled_qty`（v1.1.67；None＝不知道）
         self.cancel_calls = []
         self.places = []
         if not supports_price_kw:
@@ -65,7 +66,8 @@ class FakeBroker:
     def cancel_remaining(self, symbol, order_ret, expect_remaining=0):
         self.cancel_calls.append(expect_remaining)
         if self.cancel_ok:
-            return {"ok": True, "raw": {"status": "cancelled"}}
+            return {"ok": True, "raw": {"status": "cancelled"},
+                    "cancelled": expect_remaining, "filled_qty": self.cancel_filled}
         return {"ok": False, "reason": self.cancel_reason}
 
     def query_inventories(self):
@@ -129,6 +131,30 @@ class TestSettleUnfilledSell(Base):
         self.assertFalse(res["resent"])
         self.assertEqual(b.places, [], "查不到成交量時不得重送")
         self.assertEqual(res["pending_shares"], 772)
+
+    def test_order_detail_fill_qty_unlocks_resend(self):
+        """2026-12-23 實戰（v1.1.67）：兩個查詢來源都回空，但**撤單回報的委託明細**說 0 成交。
+
+        0050 賣 4,000 @87.05：成交回報與庫存 `qty_sm` 在 13:25–13:30 一律回空
+        ⇒ 舊程式判「不知道成交多少」⇒ 不重送 ⇒ C 閘門連兩天只送出單、一股都沒賣掉。
+        `mat_qty_share=0` 是**券商自己記的** 0 成交，可以安全接上「確認取消後重送一次」。
+        """
+        b = FakeBroker(price=87.0, fills=[], cancel_filled=0)
+        res = lu.settle_unfilled_sell(b, "0050", 4000, None, {"ord_no": "Z0100"}, price=87.05)
+        self.assertTrue(res["cancelled"])
+        self.assertTrue(res["resent"], "券商回報 0 成交 ⇒ 必須走重送（否則 C 閘門永遠賣不掉）")
+        self.assertEqual(b.places[0]["qty"], 4000, "0 成交 ⇒ 全數重送")
+        self.assertEqual(b.places[0]["price"], lu.sell_limit_price(87.0, 0.3))
+        self.assertTrue(any("委託明細" in n for n in res["notes"]), "要留下成交股數的來源")
+
+    def test_order_detail_partial_fill_only_resends_the_rest(self):
+        """券商記了部分成交 ⇒ 只重送沒成交的那一段（重送已成交的股數＝真錢賣超）。"""
+        b = FakeBroker(price=264.0, fills=[], cancel_filled=1)
+        res = lu.settle_unfilled_sell(b, "2603", 772, None, {"ord_no": "O1"}, price=264.5)
+        self.assertTrue(res["resent"])
+        self.assertEqual(b.places[0]["qty"], 771)
+        self.assertEqual(res["filled"], 772, "已成交 1 + 重送 771，重送那段查不到 ⇒ 先依送單股數記帳")
+        self.assertEqual(res["pending_shares"], 771, "重送那段仍要留待對帳")
 
     def test_cancel_failure_never_resends(self):
         b = FakeBroker(price=264.0, fills=[], cancel_ok=False, cancel_reason="000017 非該盤別")
@@ -382,6 +408,30 @@ class TestProviderCancelRemaining(Base):
         self.assertFalse(res["ok"])
         self.assertEqual(calls["cancel"], [])
 
+    def test_cancel_reports_filled_qty_from_order_detail(self):
+        """撤單成功時把券商記的成交股數（`mat_qty_share`）往上帶（v1.1.67）。
+
+        2026-12-23 的真實形狀：`org_qty_share=4000`、`mat_qty_share=0`、`cel_qty_share=4000`、
+        `celable='2'` ⇒ 0 成交、整張撤掉。這個數字是上層唯一能拿到的成交股數。
+        """
+        p, _calls, _ = self._provider(
+            rows=[{**self.ORDER_ROW, "stock_no": "0050", "buy_sell": "S",
+                   "org_qty_share": 4000, "mat_qty_share": 0}])
+        res = p.cancel_remaining("0050", {"ord_no": "Z0040"}, 4000)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["filled_qty"], 0, "欄位有值就是券商的權威數字（含 0）")
+
+    def test_missing_mat_field_is_unknown_not_zero(self):
+        """欄位缺席（舊形狀／券商改版）⇒ `None`＝不知道，**不可以**當成 0 成交。
+
+        0 成交是可以拿去重送的結論（真錢上猜錯就是賣超），所以寧可維持「不知道、不重送」。
+        """
+        row = {k: v for k, v in self.ORDER_ROW.items() if k != "mat_qty_share"}
+        p, _calls, _ = self._provider(rows=[row])
+        res = p.cancel_remaining("0050", {"ord_no": "Z0040"}, 1)
+        self.assertTrue(res["ok"], res)
+        self.assertIsNone(res["filled_qty"])
+
 
 class TestSourceGuards(unittest.TestCase):
     def _read(self, rel):
@@ -403,6 +453,18 @@ class TestSourceGuards(unittest.TestCase):
 
     def test_provider_exposes_cancel(self):
         self.assertIn("def cancel_remaining", self._read("data/esun_provider.py"))
+
+    def test_cancel_reports_filled_qty(self):
+        """v1.1.67：撤單要回報券商記的成交股數，上層才有第三個成交來源。"""
+        self.assertIn('"filled_qty"', self._read("data/esun_provider.py"))
+        self.assertIn("mat_qty_share", self._read("data/esun_provider.py"))
+
+    def test_zero_fill_release_books_nothing(self):
+        """券商回報 0 成交的停泊釋出 ⇒ 不動帳本／不記流水／不發 TG（v1.1.67 才可達的路徑）。"""
+        trader = self._read("selfselect_trader.py")
+        i_guard = trader.index("if done <= 0:")
+        i_book = trader.index("_park_log_trade({'ts': datetime.now().strftime('%Y-%m-%dT%H:%M:%S'), 'action': 'SELL'")
+        self.assertLess(i_guard, i_book, "0 成交的守衛必須排在記帳與流水之前")
 
     def test_trader_hard_stop_uses_same_path(self):
         """硬停損改由 `signal=-1` 驅動、走同一條賣出（不得另外寫一條下單路徑）。"""

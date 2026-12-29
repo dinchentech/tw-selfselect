@@ -482,6 +482,30 @@ def recheck_fill(broker, symbol, filled, requested):
     return best
 
 
+def _cancel_reported_filled(cres, requested):
+    """撤單回報裡**券商自己記的成交股數**（`cancel_remaining()` 的 `filled_qty`）；不知道回 `None`。
+
+    為什麼要有（2026-12-23，v1.1.67）：成交股數原本只有兩個來源（成交回報、庫存 `qty_sm`），
+    而模擬環境在 13:25–13:30 那兩個**一律回空** ⇒ `resolve_fill()` 回 `None`。
+    12/23 的 0050 賣單就是這樣：券商委託明細寫著 `mat_qty_share=0`（0 成交）、
+    `cel_qty_share=4000`（整張撤掉），程式卻判「不知道成交多少」⇒ 依規則不重送
+    ⇒ C 閘門（跌破年線釋出停泊）連兩天只送出單、一股都沒賣掉。
+    撤單函式本來就抓了那一列，這裡只是把它帶上來的數字用起來。
+
+    ⚠️ `None` ＝ 不知道（欄位缺席／舊 provider），**不能當 0**（0 成交＝可以重送的結論）。
+    """
+    if not isinstance(cres, dict):
+        return None
+    v = cres.get("filled_qty")
+    if v is None:
+        return None
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return max(0, min(n, int(requested or 0)))
+
+
 def settle_unfilled_sell(broker, symbol, requested, filled, order_ret, price=None,
                          label="賣出", window_open=True, notify_fn=None):
     """賣單成交不足時的收尾：**取消未成交餘量 →（確認取消後）用可成交價重送一次**。
@@ -542,20 +566,36 @@ def settle_unfilled_sell(broker, symbol, requested, filled, order_ret, price=Non
             out["pending_shares"] = req
         return out
 
-    # ── 取消成功：先重新確認成交（成交回報 → 庫存 qty_sm 兩段備援）──────────────
+    # ── 取消成功：先重新確認成交（成交回報 → 庫存 qty_sm → **撤單回報的 mat_qty_share**）──
     out["cancelled"] = True
     got2 = _sell_filled_total(broker, symbol, req)
     if got2 is not None:
         got = max(got or 0, int(got2))
+    # 2026-12-23（v1.1.67）：前兩個來源在模擬環境的 13:25–13:30 常常都回空，但**撤單回報裡
+    #   就帶著券商記的成交股數**（委託明細的 `mat_qty_share`）⇒ 第三段備援。
+    #   拿到「確定 0 成交」才能安全接上下面「確認取消後用可成交價重送一次」那一條
+    #   （12/23 的 0050：`mat_qty_share=0`、`cel_qty_share=4000`，舊程式判「不知道」⇒ 不重送
+    #   ⇒ 停泊釋出連兩天一股都沒賣掉）。拿不到（None）就維持舊行為：不重送、留待對帳。
+    _bf = _cancel_reported_filled(cres, req)
+    if _bf is not None:
+        if got is None or _bf > got:
+            got = _bf
+        if got2 is None:
+            out["notes"].append(f"🧾 {symbol} 成交股數取自委託明細（券商回報 {got}/{req} 股）")
     out["filled"] = got
-    out["notes"].append(f"🧾 {symbol} 未成交餘量已取消（券商確認，剩 {remaining} 股）")
+    _canc_qty = 0
+    try:
+        _canc_qty = int(cres.get("cancelled") or 0)
+    except (TypeError, ValueError):
+        _canc_qty = 0
+    out["notes"].append(f"🧾 {symbol} 未成交餘量已取消（券商確認，撤 {_canc_qty or remaining} 股）")
     if got is not None and got >= req:
         out["price"] = float(price or out["price"] or 0.0)
         return out
     if got is None:
         # 取消成功、但成交多少仍然查不到 ⇒ **不重送**（不知道已成交多少就重送＝可能賣超）
         out["pending_shares"] = remaining
-        out["notes"].append(f"⚠️ {symbol} 已成交股數仍查不到 ⇒ 不重送，留待對帳（餘 {remaining} 股）")
+        out["notes"].append(f"⚠️ {symbol} 已成交股數仍查不到 ⇒ 不重送，留待對帳（送單 {req} 股）")
         return out
     # 取消後成交量可能比送單當下多（券商回報晚到／庫存 qty_sm）⇒ 剩餘股數必須**重算**，
     # 否則會把已經成交的那幾股再賣一次（真錢＝賣超）。

@@ -18,11 +18,16 @@ MIS（TWSE 官方即時行情）是這個 repo **現成的**第二來源（持�
 2. MIS 也拿不到時，**行為與 v1.1.41 完全相同**：回 `0.0`。
 3. 備援只在**失敗路徑**才打網路；玉山正常時 MIS 一次都不該被呼叫（下單窗口逐檔串行的時間預算）。
 4. 任何例外都不可外拋（報價路徑不能因為備援而炸）。
+5. （v1.1.68）**備援價不算「恢復」**：`_quote_missing` 只在玉山真的回正 `lastPrice`（或
+   `_mis_fallback_price` 之外的成功路徑）才清掉，且要印 `✅ <sym> 報價已恢復（價，缺價 N 秒）`。
+   另外「玉山有回應但沒有 `lastPrice`」的 log 文字是 `玉山回應無成交價（該檔尚未成交…）`，
+   **不可**寫成「玉山取價失敗」——12/29 2207 的三行 🩹 就是這個形狀（當日第一筆成交 09:02:45）。
 """
 import contextlib
 import io
 import importlib
 import os
+import time
 import unittest
 from unittest.mock import patch
 
@@ -71,9 +76,11 @@ class MisFallbackTest(unittest.TestCase):
         if P is None:
             raise unittest.SkipTest("需要玉山 SDK（esun_marketdata / esun_trade）")
         P._quote_missing.clear()
+        P._quote_src.clear()
 
     def tearDown(self):
         P._quote_missing.clear()
+        P._quote_src.clear()
 
     def _mis(self, mapping):
         """把 MIS 換成樁；回傳 mock 以便斷言有沒有被呼叫。"""
@@ -93,7 +100,8 @@ class MisFallbackTest(unittest.TestCase):
         self.assertEqual(px, 377.0, '玉山兩次逾時 ⇒ 應該拿到 MIS 的當日成交價')
         self.assertEqual(stub.calls, 2, '玉山仍只重試一次，不可因備援多打')
         self.assertIn('🩹 2408 玉山取價失敗（逾時／斷線）⇒ 改用 TWSE MIS 備援價 377.00', buf.getvalue())
-        self.assertEqual(P._quote_missing, {}, '備援拿到價 ⇒ 不再算缺價')
+        self.assertIn('2408', P._quote_missing,
+                      'v1.1.68：備援價不是玉山的成交價 ⇒ 仍算缺價，等玉山真的回價才印 ✅')
         mis.assert_called_once()
         self.assertFalse(mis.call_args.kwargs.get('allow_prev_close', True),
                          '備援必須禁止退回昨收')
@@ -125,15 +133,71 @@ class MisFallbackTest(unittest.TestCase):
         self.assertEqual(stub.calls, 1)
 
     def test_missing_last_price_also_triggers_fallback(self):
-        """玉山「有回應但沒有 lastPrice」＝靜默回 0 的老路徑，也要救。"""
-        mis = self._mis({'2408': {'price': 377.0}})
+        """玉山「有回應但沒有 lastPrice」＝靜默回 0 的老路徑，也要救。
+
+        v1.1.68：這條是**玉山有回應、該檔尚未成交**（12/29 2207 的形狀：當日第一筆成交在 09:02:45）
+        ⇒ 文字不可寫成「玉山取價失敗」（會被讀成玉山／網路壞了）。
+        """
+        mis = self._mis({'2615': {'price': 109.25, 'source': 'bid_ask_mid'}})
         p, stub = _make_provider([{'lastPrice': 0}])
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            px = p.get_current_price('2408')
-        self.assertEqual(px, 377.0)
-        self.assertIn('回應沒有 lastPrice', buf.getvalue())
+            px = p.get_current_price('2615')
+        self.assertEqual(px, 109.25)
+        out = buf.getvalue()
+        self.assertIn('🩹 2615 玉山回應無成交價（該檔尚未成交，回應沒有 lastPrice）', out)
+        self.assertNotIn('取價失敗', out, '玉山有回應就不叫失敗（失敗留給 ⚠️／❌ 的兩條路）')
         mis.assert_called_once()
+
+    def test_recovery_line_is_printed_after_fallback_rounds(self):
+        """v1.1.68：備援撐過幾圈之後，玉山真的回成交價要留下 `✅ 報價已恢復`。
+
+        12/29 的形狀：09:00:00／09:01:01／09:02:03 三圈 `lastPrice=0`（成形價備援），09:02:45 才第一筆
+        成交。舊版在備援成功時 pop 掉 `_quote_missing` ⇒ 之後**一行 ✅ 都沒有**，只能靠
+        「沒有第二個 🩹」反推；這支守住「三圈 🩹 之後接一行 ✅」。
+        """
+        mis = self._mis({'2207': {'price': 561.0, 'source': 'bid_ask_mid'}})
+        p, stub = _make_provider([{'lastPrice': 0}, {'lastPrice': 0}, {'lastPrice': 567.0},
+                                  {'lastPrice': 568.0}])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(p.get_current_price('2207'), 561.0)
+            self.assertEqual(p.get_current_price('2207'), 561.0)
+            self.assertEqual(p.get_current_price('2207'), 567.0, '玉山回真成交價了')
+            self.assertEqual(p.get_current_price('2207'), 568.0)
+        out = buf.getvalue()
+        self.assertEqual(out.count('🩹'), 2, '前兩圈走備援')
+        self.assertEqual(out.count('報價已恢復'), 1, '只印一次')
+        self.assertIn('✅ 2207 報價已恢復（567.00，缺價', out)
+        self.assertEqual(P._quote_missing, {}, '玉山回真價後才清掉，不可留在缺價名單')
+        self.assertEqual(mis.call_count, 2, '玉山正常後不可再打 MIS')
+
+    def test_quote_missing_is_cleared_across_days(self):
+        """缺價名單是日界狀態：備援不再 pop 之後，跨日不清就會印出「缺價 86400 秒」。"""
+        p, _ = _make_provider([])
+        P._quote_missing['2207'] = time.time() - 86400
+        p._session_date = '2020-01-01'          # 假裝這份登入狀態是昨天的
+        self.assertTrue(p._ensure_available())
+        self.assertEqual(P._quote_missing, {}, '跨日要清掉缺價名單')
+
+    def test_quote_source_tells_mid_from_trade_price(self):
+        """v1.1.68：`get_current_price` 只回一個 float，但**成形價不是成交價**。
+
+        下游的現價快照（`logs/intraday_buckets.jsonl`）據此標 `px_source`，分析端排除中價
+        （12/29 09:00 的 2207 `px=561` 就是中價；玉山當天第一筆成交在 09:02:45）。
+        """
+        self._mis({'2207': {'price': 561.0, 'source': 'bid_ask_mid'}})
+        p, _ = _make_provider([{'lastPrice': 0}, {'lastPrice': 567.0}])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(p.get_current_price('2207'), 561.0)
+            self.assertEqual(P.quote_source('2207'), P.QUOTE_SRC_MIS_MID, '成形價要標中價')
+            self.assertEqual(p.get_current_price('2207'), 567.0)
+            self.assertEqual(P.quote_source('2207'), P.QUOTE_SRC_ESUN, '玉山回價要標回成交價')
+        self.assertIn(P.QUOTE_SRC_MIS_MID, P.NON_TRADE_QUOTE_SOURCES,
+                      '中價必須列在「不可當成交價」清單')
+        self.assertNotIn(P.QUOTE_SRC_ESUN, P.NON_TRADE_QUOTE_SOURCES)
+        self.assertEqual(P.quote_source('9999'), P.QUOTE_SRC_ESUN, '沒紀錄 ⇒ 當成正常成交價')
+        self.assertEqual(P.quote_source('9999', default='x'), 'x', 'default 可覆寫')
 
     def test_zero_mis_price_is_ignored(self):
         self._mis({'2408': {'price': 0}})
@@ -153,7 +217,8 @@ class MisFallbackTest(unittest.TestCase):
         self.assertIn('🩹 2615 玉山取價失敗（其他錯誤）⇒ 改用 TWSE MIS 成形價 109.25', out)
         self.assertIn('最佳買賣價中價', out)
         self.assertNotIn('備援價 109.25', out, '成形價不可印成「成交價」')
-        self.assertEqual(P._quote_missing, {}, '有價就不算缺價')
+        self.assertIn('2615', P._quote_missing,
+                      'v1.1.68：成形價不是玉山的成交價 ⇒ 仍算缺價（恢復時要印 ✅）')
 
 
 class MisFallbackKnobTest(unittest.TestCase):

@@ -10,7 +10,15 @@
 > （以及更細執行已被量到的代價：隔日限價買成交率 63%、少 5.5pp 報酬，見 `cairn/bar-timeframe.md`）。
 
 資料來源：主程式每 N 分鐘寫的 `logs/intraday_buckets.jsonl`（`INTRADAY_SNAPSHOT=1`，純觀測）。
-每行：`{ts, date, symbol, bucket, interval_min, px, strategy}`。
+每行：`{ts, date, symbol, bucket, interval_min, px, px_source, strategy}`。
+
+## ⚠️ 非成交價那幾格要排除（2026-12-29，v1.1.68）
+
+`px` 偶爾是**成形價**（玉山沒成交價 ⇒ TWSE MIS 最佳買賣價中價），不是成交價
+（12/29 09:00 的 2207 `px=561` 就是中價）。把中價當成交價會**高估**「盤中最好價」的價差。
+所以主程式多寫一個 `px_source`：`esun_last`（玉山成交價）／`mis_last`（MIS 當日成交價，仍是真成交價）／
+`minute_close`（玉山的分鐘K收盤，真成交價）／**`mis_bid_ask_mid`（成形價＝排除）**。
+沒有 `px_source` 的舊資料（v1.1.68 之前）一律當成交價用。
 
 ## 口徑
 
@@ -38,6 +46,9 @@ from pathlib import Path
 DEFAULT_FILE = Path("logs/intraday_buckets.jsonl")
 REF_HHMM = (13, 25)          # 日K策略的下單窗口起點
 ROUND_TRIP_BP = 59.0         # 0.1425%×2 + 0.3% ≈ 0.585%（四捨五入）
+# 不能當成交價用的 `px_source`（成形價）；與 `data.esun_provider.NON_TRADE_QUOTE_SOURCES` 同義
+# （不直接 import：這支要能在沒裝玉山 SDK 的機器上跑）。
+NON_TRADE_SOURCES = ("mis_bid_ask_mid",)
 
 
 def _hhmm(ts):
@@ -75,6 +86,11 @@ def load_rows(path=DEFAULT_FILE, symbol=""):
         except (TypeError, ValueError):
             px = 0.0
         if not d or hm is None or px <= 0:
+            bad += 1
+            continue
+        # 成形價（中價）不是成交價 ⇒ 不可拿來算「盤中最好價」，與壞行一樣計入 bad
+        # （舊資料沒有 px_source ⇒ 視為成交價，不影響既有 12/10 那批樣本）
+        if str(rec.get("px_source") or "") in NON_TRADE_SOURCES:
             bad += 1
             continue
         out[d][sym].append((hm, px))
@@ -141,7 +157,7 @@ def main(argv=None):
             rows.append((d, sym, g))
 
     print(f"資料：{args.file}（{len(days)} 天、{len(rows)} 個 日期×檔 樣本"
-          + (f"、略過 {bad} 行" if bad else "") + "）")
+          + (f"、略過 {bad} 行（壞行／成形價等非成交價）" if bad else "") + "）")
     print(f"日期範圍：{days[0]} ~ {days[-1]}")
     if len(days) < args.min_days:
         print(f"⚠️ 只有 {len(days)} 天：**還不足以當結論**（本工具是累積式，建議 ≥ 10 個交易日）")

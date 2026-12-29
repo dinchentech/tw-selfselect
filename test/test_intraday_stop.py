@@ -151,6 +151,24 @@ class TestSourceGuards(unittest.TestCase):
         for banned in ('place_order', 'place_buy', 'signal =', 'holdings['):
             self.assertNotIn(banned, blk, f'快照區塊不可以有交易動作：{banned}')
 
+    def test_snapshot_records_px_source(self):
+        """v1.1.68：快照要標價格來源，成形價（中價）才不會被當成成交價。
+
+        12/29 09:00 的 2207 `px=561` 是 MIS 最佳買賣價中價，拿它算「盤中最好價」會高估價差
+        ⇒ 每列都要有 `px_source`，且分析端排除 `mis_bid_ask_mid`。
+        """
+        start = self.src.index('# ── 盤中每 N 分鐘的現價快照')
+        end = self.src.index('# ── 日K策略只在「收盤前下單窗口」', start)
+        blk = self.src[start:end]
+        self.assertIn("'px_source': _px_src", blk, '快照每列都要有 px_source')
+        self.assertIn('from data.esun_provider import quote_source', blk,
+                      '來源要取自玉山 provider（成形價 vs 成交價）')
+        self.assertIn("_px_src = 'minute_close'", blk,
+                      '報價拿不到、改用今天的分鐘K收盤時也要標來源（那是真成交價）')
+        from scripts.intraday_gap_analysis import NON_TRADE_SOURCES
+        self.assertIn('mis_bid_ask_mid', NON_TRADE_SOURCES,
+                      '分析端要排除成形價，兩邊字串必須一致')
+
     def test_env_example_documents_knobs(self):
         ex = (_ROOT / '.env.example.txt').read_text(encoding='utf-8')
         for key in ('STOP_CHECK_WINDOW', 'STOP_CHECK_MIN', 'BAR_INTERVAL_MIN', 'INTRADAY_SNAPSHOT'):

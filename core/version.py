@@ -9,11 +9,11 @@
 
 ## 版本沿革
 
-> **線上部署狀態（2026-12-14 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.65**
-> （banner `v1.1.65｜build 2026-12-10 23:36:54｜bc73f25a`，12/14 16:07:40 啟動時由使用者貼的 VM log 核對，
-> 與本機 `build_info()` 逐位一致）。
-> **v1.1.66 待部署**：停泊 A 閘門的訊息三態拆分（`selfselect_trader.park_idle_if_due`）——純字串、
-> 不動任何判斷。`deploy_source.sh` 一律由使用者手動執行。
+> **線上部署狀態（2026-12-29 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.67**
+> （12/29 08:01:17 啟動 banner `v1.1.67｜build 2026-12-23 22:32:53｜89dabbec`，log 核對）。
+> **v1.1.68 待部署**：報價診斷三件修正＋現價快照加 `px_source`（「玉山有回應但沒有 `lastPrice`」
+> 不再叫「取價失敗」；備援價不算恢復 ⇒ 恢復時會印 `✅ 報價已恢復`；成形價那格不再被當成交價
+> 算進「盤中最好價」的統計），**取價行為零變動**。`deploy_source.sh` 一律由使用者手動執行。
 > ⚠️ `.env` **不隨部署同步**（`deploy_source.sh` 會保留 VM 上既有的 `.env`）⇒ A/C 閘門預設就開，
 > 不需要加任何設定；要關閉才需要在 VM 的 `.env` 加 `PARK_MARKET_FILTER=false` 並重啟容器。
 
@@ -25,6 +25,48 @@
   依使用者裁定「**非程式本身的變更不要動版號**」**撤回**，程式版本回到 `1.1.3`。
   教材／文件／`.env`／cache／報告 JSON 的變更一律不升版號；只有 `core/`、`scripts/`、`strategies/`、`data/`、`utils/`、
   `selfselect_trader.py` 這類執行期程式的修改才 +1。
+- `1.1.68`（2026-12-29）**報價診斷三件修正＋現價快照標價格來源（取價行為零變動）**
+  （`data/esun_provider`、`selfselect_trader.py`、`scripts/intraday_gap_analysis.py`）：
+  ①「玉山**有回應**但沒有 `lastPrice`」改印 `🩹 2207 玉山回應無成交價（該檔尚未成交，回應沒有
+  lastPrice）⇒ …`，**不再寫「玉山取價失敗」**（那兩個字留給真的有 ⚠️／❌ 的逾時／其他錯誤兩條路）；
+  ②`_mis_fallback_price()` **不再 pop `_quote_missing`** ⇒ 備援價（含成形價）不算恢復，之後玉山真的
+  拿回 `lastPrice` 才補印 `✅ 2207 報價已恢復（567.00，缺價 165 秒）`；
+  ③`get_current_price()` 另記**報價來源**（`quote_source()`：`esun_last`／`mis_last`／
+  **`mis_bid_ask_mid`＝成形價、不是成交價**）⇒ `logs/intraday_buckets.jsonl` 每列多寫 `px_source`
+  （報價拿不到改用今天分鐘K收盤時標 `minute_close`），`intraday_gap_analysis.py` 讀檔時排除中價
+  （與壞行一起計入「略過」；沒有 `px_source` 的舊資料仍當成交價）。
+  為什麼要 ③：12/29 09:00 那格 `px=561` 是 MIS 中價，拿它當成交價會讓「盤中最好價」憑空多一個低點、
+  **高估價差**（該工具是「要不要更勤盯盤」的唯一證據來源）。
+  起因：使用者貼 12/29 VM log 問「為何一直取無價格?」（`[09:00:00]／[09:01:01]／[09:02:03] 🩹 2207`）。
+  唯讀探針（`docker exec -i … python -` 讀玉山 `intraday.quote`／分鐘K）定案：**玉山沒壞**——該檔當日
+  `openPrice 567`、**`openTime 09:02:45`＝第一筆成交**，三次取價全在它之前 ⇒ `lastPrice` 必為 0；
+  同圈其他持股（2618 4,000 股、5876 3,000 股）零 🩹，當天到 12:24 只成交 72 筆／87 張（超稀疏）。
+  成形價 561（09:00、09:01）→ 563（09:02）貼著盤面（561 即當日最低價，`lowTime 09:04:43`）。
+  影響 0：下單在 13:25–13:30，屆時早有成交價；主迴圈沒停（`intraday_buckets.jsonl` 一路到 12:24）。
+  測試：`test/test_quote_mis_fallback.py`（+3 支：三圈 🩹 後接一行 ✅ 恢復、跨日清掉缺價名單、
+  報價來源分辨中價與成交價；兩支斷言改守「備援不算恢復」）、`test/test_intraday_gap_analysis.py`
+  （+2 支：成形價被排除、`mis_last` 與舊資料仍可用）、`test/test_intraday_stop.py`
+  （+1 支：快照每列要有 `px_source`）。配套：`_roll_day_if_needed()` 一併清 `_quote_missing`
+  與 `_quote_src`（都是日界狀態）。⚠️ 1.1.68 從未部署過 ⇒ 第 ③ 項**併入同一版**
+  （不出現沒上線的 1.1.69）。
+- `1.1.67`（2026-12-23）**撤單回報的成交股數（委託明細 `mat_qty_share`）＝第三個成交來源**
+  （`data/esun_provider.cancel_remaining`、`core/live_utils.settle_unfilled_sell`、
+  `selfselect_trader.park_release_all`）。
+  12/23 的 VM log 出現 `⚠️ 0050 已成交股數仍查不到 ⇒ 不重送，留待對帳`，使用者問「買賣了 0050 但查不到?」。
+  查證（唯讀 SSH ＋券商委託明細）：①**沒有賣成**——`ord_no=Z0100`（12/23 13:26:04）賣 4,000 @87.05，
+  `org_qty_share=4000`／**`mat_qty_share=0`**／`cel_qty_share=4000`／`celable=2`（0 成交、整張撤掉），
+  12/22 也一樣（12/22 快照空、12/23 開機 +4,000 修正）；②12/21 買的 4,000 @93.25 **有成交**（12/21 快照
+  `transactions: 0050 B 4000`、庫存 `qty_b=4000`）⇒ 手上還是 4,000 股 0050，帳本卻一度記成 0 股。
+  根因：`resolve_fill()` 只有兩個來源（成交回報 `get_transactions_by_date`、庫存 `qty_sm`），
+  模擬環境在 13:25–13:30 **兩個都回空** ⇒ 判「不知道成交多少」⇒ 依規則不重送 ⇒ **C 閘門連兩天只送出單**。
+  修法：撤單函式本來就抓著那張委託明細，順手把 `mat_qty_share` 帶成 `filled_qty`（**欄位缺席回 `None`
+  ＝不知道，不當 0**）；`settle_unfilled_sell()` 在兩個查詢來源都空時採用它 ⇒ 「確定 0 成交」才接得上
+  既有的「確認取消後用可成交價重送一次」（滑價 0.3%、最多 1 次）。配套：
+  ①`park_release_all()` 券商回報 0 成交時**不動帳本、不記流水、不發 TG**（這條路 v1.1.67 才第一次可達）；
+  ②訊息改寫（`撤 {X} 股`／`送單 {req} 股`）——舊字串「剩 4000 股」會被讀成「還持有 4,000 股」，
+  正是這次誤解的來源。
+  測試：`test/test_exit_cancel_resend.py`（+8 支：委託明細的 0 成交解鎖重送、部分成交只重送餘量、
+  欄位缺席回 None、0 成交不記流水）。
 - `1.1.66`（2026-12-14）**停泊 A 閘門的訊息三態拆分**（`selfselect_trader.park_idle_if_due`）。
   12/14 的 VM log 出現同一秒的自相矛盾：`📉 大盤過濾（停泊·即時）：指數 36,959 < MA200 38,560，留現金`
   下一行卻是 `🅿️ 大盤 < MA200／年線判斷未知 ⇒ 依 A 留現金、不停泊`。根因：閘門的 `_why` 是**寫死的字串**，
@@ -685,7 +727,7 @@ import hashlib
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.66"
+APP_VERSION = "1.1.68"
 
 # ── 建置標記 ─────────────────────────────────────────────────────────────
 # ⚠️ 這裡**不是**「程式啟動時間」。原本 banner 用 `datetime.now()` 當 BUILD_DATE，

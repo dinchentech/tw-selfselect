@@ -112,6 +112,30 @@ def quote_missing_snapshot():
     return dict(_quote_missing)
 
 
+# ── 報價來源（2026-12-29，v1.1.68）─────────────────────────────────────────
+# 為什麼要記：`get_current_price()` 回的就只是一個 float，但同一個數字可能是
+#   ① 玉山 `lastPrice`（真成交價）、② TWSE MIS `z`（也是真成交價，只是換來源）、
+#   ③ **成形價（最佳買賣價中價）——不是成交價**。
+# 下游的現價快照（`logs/intraday_buckets.jsonl`）拿它算「盤中最好價 vs 13:25 下單價」，
+#   把中價當成交價會高估價差（12/29 09:00 的 2207 `px=561` 就是中價）⇒ 快照要多記一個
+#   `px_source`，`scripts/intraday_gap_analysis.py` 再把非成交價那幾格排除。
+# 三者之中**只有 `mis_bid_ask_mid` 不是成交價**（`mid` 這個字在分析端也是判準）。
+_quote_src = {}                     # {symbol: 'esun_last' | 'mis_last' | 'mis_bid_ask_mid'}
+QUOTE_SRC_ESUN = "esun_last"        # 玉山 == 真成交價
+QUOTE_SRC_MIS_LAST = "mis_last"     # MIS 當日最後成交價（也是真成交價）
+QUOTE_SRC_MIS_MID = "mis_bid_ask_mid"   # 成形價＝最佳買賣價中價，**不是成交價**
+NON_TRADE_QUOTE_SOURCES = (QUOTE_SRC_MIS_MID,)     # 不可當成交價用（分析端排除）
+
+
+def quote_source(symbol, default: str = QUOTE_SRC_ESUN) -> str:
+    """該檔**最近一次**成功報價的來源；沒紀錄（還沒取過價／非玉山 broker）⇒ 回 `default`。"""
+    return _quote_src.get(str(symbol), default)
+
+
+def quote_source_snapshot():
+    """目前各檔的報價來源 `{symbol: source}`（測試／診斷用）。"""
+    return dict(_quote_src)
+
 def _note_quote_failed(symbol):
     """記住第一次失敗的時間（同檔連續失敗不覆寫，缺價秒數才不會被重試洗短）。"""
     _quote_missing.setdefault(str(symbol), time.time())
@@ -234,7 +258,12 @@ class EsunProvider:
         return datetime.now().strftime("%Y-%m-%d")
 
     def _roll_day_if_needed(self):
-        """跨日時清掉所有日界登入狀態，讓下一次 login() 真的重登。"""
+        """跨日時清掉所有日界登入狀態，讓下一次 login() 真的重登。
+
+        v1.1.68：順手清掉 `_quote_missing`（缺價名單是模組級、也該是日界狀態）。
+        v1.1.42 起備援成功會 pop，所以這條很少被踩到；但現在備援**不再** pop ⇒ 一檔若整日
+        沒等到玉山的成交價，隔天第一次拿回價會印 `缺價 86400 秒` 這種誤導數字。
+        """
         today = self._today()
         if self._session_date == today:
             return
@@ -244,6 +273,8 @@ class EsunProvider:
         self._trade_date = None
         self._trade_failed_date = None
         self._session_date = today
+        _quote_missing.clear()
+        _quote_src.clear()          # 報價來源也是日界狀態（昨天的來源不得當今天的）
 
     # ── keyring helpers ──────────────────────────────────────────
 
@@ -442,6 +473,11 @@ class EsunProvider:
         🩹 2026-11-16（v1.1.42）：玉山**全部失敗**（含「有回應但沒有 `lastPrice`」）時改抓
         TWSE MIS 的當日最後成交價，印 `🩹 2408 玉山取價失敗（…）⇒ 改用 TWSE MIS 備援價 377.00`；
         MIS 也拿不到就照舊回 `0.0`（呼叫端行為完全不變）。MIS 只有昨收時**不使用**。
+
+        📌 2026-12-29（v1.1.68，只改文字與診斷狀態）：`lastPrice` 為 0 的那條路（玉山**有回應**）
+        改印 `🩹 2207 玉山回應無成交價（該檔尚未成交，回應沒有 lastPrice）⇒ …`，不再寫「玉山取價失敗」；
+        備援價也不再清掉 `_quote_missing` ⇒ 之後玉山真的拿回成交價時會補印
+        `✅ 2207 報價已恢復（567.00，缺價 165 秒）`。理由與實測見 `_mis_fallback_price` 的說明。
         """
         if not self._ensure_available():
             return 0.0
@@ -452,9 +488,13 @@ class EsunProvider:
                 px = float(q.get("lastPrice", 0))
                 if px > 0:
                     _note_quote_recovered(symbol, px)
+                    _quote_src[str(symbol)] = QUOTE_SRC_ESUN
                     return px
                 _note_quote_failed(symbol)       # 有回應但沒有成交價 ⇒ 對呼叫端就是「沒價」
-                return self._mis_fallback_price(symbol, "回應沒有 lastPrice")
+                # v1.1.68：這條是「玉山**有回應**、只是沒有成交價」⇒ 訊息不再寫成「取價失敗」
+                #   （12/29 2207 那三行 🩹 就是它，讀起來像玉山／網路壞了，
+                #    事實是該檔當日第一筆成交在 09:02:45、三次取價全在它之前）
+                return self._mis_fallback_price(symbol, "回應沒有 lastPrice", no_trade=True)
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
                 if _attempt < NET_QUOTE_RETRIES:
                     # ⚠️ 2026-11-17：**中途**逾時也要記進 `_quote_missing`，否則「重試就成功」
@@ -477,7 +517,7 @@ class EsunProvider:
                 return self._mis_fallback_price(symbol, "其他錯誤")
         return 0.0
 
-    def _mis_fallback_price(self, symbol, reason: str) -> float:
+    def _mis_fallback_price(self, symbol, reason: str, no_trade: bool = False) -> float:
         """玉山取價失敗後的備援：TWSE MIS 的**今天**的價（拿不到就回 `0.0`，與 v1.1.41 相同）。
 
         取價順序（在 `core.inst_data._parse_mis_quotes` 內）：當日最後成交價 `z`
@@ -488,6 +528,17 @@ class EsunProvider:
         隨機抽 12 檔只有 3 檔有值；2615／2609／2603 連測 8 次（24 秒）**一次都沒有** `z`
         （同批 2408 是 8/8 都有）⇒ 只認 `z` 的備援對那三檔等於不存在。五檔買賣價 `b`／`a`
         同期 12/12 都有值 ⇒ 補這一階（成形價是今天的價，不是昨收）。
+
+        📌 2026-12-29（v1.1.68）兩件判讀修正，**只改文字與診斷狀態，不改取價行為**：
+        ①`no_trade=True`＝玉山**有回應**、只是 `lastPrice` 為 0 ⇒ 改印
+          `玉山回應無成交價（該檔尚未成交，回應沒有 lastPrice）`，**不再寫「玉山取價失敗」**。
+          12/29 2207 的三行 🩹 正是這個形狀，讀起來像玉山／網路壞了；實測（唯讀探針讀玉山
+          `intraday.quote`）該檔當日 `openTime=09:02:45`＝第一筆成交，三次取價全在它之前，
+          同圈其他持股一條 🩹 都沒有 ⇒ 玉山連線正常。「失敗」二字留給真的有 ⚠️／❌ 的兩條路。
+        ②**不再 pop `_quote_missing`**：成形價／備援價**不是玉山給的成交價**，不算恢復
+          ⇒ 缺價狀態留著，之後玉山真的拿回 `lastPrice` 才印
+          `✅ 2207 報價已恢復（567.00，缺價 165 秒）`。（舊版在這裡 pop 掉，於是 12/29 那三行之後
+          **完全沒有任何「已恢復」的證據**，只能靠「沒有第二個 🩹」反推——這正是 v1.1.41 想解決的事。）
 
         任何例外都不外拋（報價路徑不可因備援而炸）。
         """
@@ -502,12 +553,17 @@ class EsunProvider:
             return 0.0
         if px <= 0:
             return 0.0
-        _quote_missing.pop(str(symbol), None)    # 有價了就不算缺價（不再印 ✅，這行已說明來源）
+        # ⚠️ v1.1.68：**不可**在這裡清 `_quote_missing`（舊版 L505 的 pop）。備援價不是玉山的成交價，
+        #   算恢復會讓「後來到底拿到真成交價沒有」再次沒有正面證據（見上方 ②）。
+        _head = ("玉山回應無成交價（該檔尚未成交，" + reason + "）" if no_trade
+                 else f"玉山取價失敗（{reason}）")
         if (q.get("source") or "last") == "bid_ask_mid":
-            print(f"[{_tpe_ts()}] 🩹 {symbol} 玉山取價失敗（{reason}）⇒ 改用 TWSE MIS 成形價 {px:.2f}"
+            _quote_src[str(symbol)] = QUOTE_SRC_MIS_MID     # ⚠️ 不是成交價
+            print(f"[{_tpe_ts()}] 🩹 {symbol} {_head}⇒ 改用 TWSE MIS 成形價 {px:.2f}"
                   f"（該檔此刻無成交價，取最佳買賣價中價）")
         else:
-            print(f"[{_tpe_ts()}] 🩹 {symbol} 玉山取價失敗（{reason}）⇒ 改用 TWSE MIS 備援價 {px:.2f}")
+            _quote_src[str(symbol)] = QUOTE_SRC_MIS_LAST    # 真成交價，只是來源換成 MIS
+            print(f"[{_tpe_ts()}] 🩹 {symbol} {_head}⇒ 改用 TWSE MIS 備援價 {px:.2f}")
         return px
 
     def get_historical_data(self, symbol: str, days: int = 30) -> pd.DataFrame:
@@ -776,8 +832,13 @@ class EsunProvider:
         5. 撤單成功要**驗回應**：`ret_code == "000000"`，且事後該單應變成 `celable != "1"`。
            `pyo3_runtime.PanicException` **不是 `Exception` 子類**，沒接 `BaseException` 會把
            panic 誤判成成功（v1.1.58 修的）。
+        6. （v1.1.67）**那一列就有成交股數 `mat_qty_share`** ⇒ 一併回報成 `filled_qty`
+           （見回傳說明）。欄位缺席回 `None`＝不知道，不要當 0。
 
         `expect_remaining` 只用在日誌與回報（我們「預期」還有多少股沒成交），不影響呼叫方式。
+
+        回傳（成功）：`{"ok": True, "raw": …, "order": …, "cancelled": 撤銷股數,
+        "filled_qty": 券商記的成交股數 or None, "expected_remaining": …}`
         """
         if self._trade_sdk is None:
             print("❌ E.Sun trade SDK not available – cannot cancel")
@@ -840,9 +901,24 @@ class EsunProvider:
             return {"ok": False,
                     "reason": "撤單後該委託仍為可取消（celable=1）⇒ 視為未確認，不重送"}
         cancelled = int(_as_int(after.get("cel_qty_share"))) if after else int(expect_remaining or 0)
+        # 2026-12-23（v1.1.67）：**那一列委託明細同時就有成交股數**（`mat_qty_share`）——
+        #   券商自己記的「這張單成交了幾股」。在此之前我們只有兩個查詢來源（成交回報
+        #   `get_transactions_by_date`、庫存 `qty_sm`），而 12/23 實戰時那兩個在 13:25–13:30
+        #   一律回空 ⇒ `resolve_fill()` 回 None ⇒ 明明 `mat_qty_share=0`（0 成交、整張撤掉）
+        #   卻被判成「不知道成交多少」⇒ 依規則不重送 ⇒ C 閘門連兩天只送出單、一股都沒賣掉。
+        #   ⇒ 把券商回報的成交股數往上帶，讓 `settle_unfilled_sell()` 有權威數字可用。
+        #   ⚠️ 欄位缺席（舊形狀／券商改版）一律回 `None`＝**不知道**，不要當 0
+        #      （0 成交是可以拿去重送的結論，猜錯在真錢上就是賣超）。
+        filled_qty = None
+        for _src in (after, row):
+            if isinstance(_src, dict) and _src.get("mat_qty_share") is not None:
+                filled_qty = max(0, _as_int(_src.get("mat_qty_share")))
+                break
         print(f"🧾 E.Sun 已取消 {symbol} 的未成交餘量（ord_no={ord_no or '—'}，"
-              f"撤 {cancelled or expect_remaining} 股，券商確認 ret_code={rc or '—'}）")
-        return {"ok": True, "raw": raw, "order": after,
+              f"撤 {cancelled or expect_remaining} 股"
+              f"{'' if filled_qty is None else f'、成交 {filled_qty} 股'}，"
+              f"券商確認 ret_code={rc or '—'}）")
+        return {"ok": True, "raw": raw, "order": after, "filled_qty": filled_qty,
                 "cancelled": cancelled, "expected_remaining": int(expect_remaining or 0)}
 
     # ── 唯讀對帳查詢（2026-09-23；`cairn/environment-scope.md` 要求真錢上線前用券商庫存對帳）──

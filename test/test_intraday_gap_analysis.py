@@ -77,6 +77,38 @@ class TestLoadRows(unittest.TestCase):
         data, _ = self.m.load_rows(p, symbol="2317")
         self.assertEqual(list(data["2026-12-10"]), ["2317"])
 
+    def test_bid_ask_mid_rows_are_excluded(self):
+        """v1.1.68：成形價（最佳買賣價中價）不是成交價 ⇒ 不可進「盤中最好價」的統計。
+
+        12/29 09:00 的 2207 `px=561` 就是中價（玉山當天第一筆成交在 09:02:45）：
+        拿它當成交價會讓 `best_low` 憑空多一個低點，把價差算得比實際好。
+        """
+        p = _write([
+            {"ts": "2026-12-29T09:00:00", "date": "2026-12-29", "symbol": "2207",
+             "px": 561, "px_source": "mis_bid_ask_mid"},
+            {"ts": "2026-12-29T09:10:00", "date": "2026-12-29", "symbol": "2207",
+             "px": 564, "px_source": "esun_last"},
+            {"ts": "2026-12-29T13:25:00", "date": "2026-12-29", "symbol": "2207",
+             "px": 570, "px_source": "esun_last"},
+        ])
+        data, bad = self.m.load_rows(p)
+        self.assertEqual(bad, 1, '成形價那一格要計入略過')
+        pts = data["2026-12-29"]["2207"]
+        self.assertEqual([px for _, px in pts], [564.0, 570.0], '561 那一格要被排除')
+        g = self.m.gaps_for_series(pts)
+        self.assertEqual(g["best_low"], 564.0, 'best_low 不可用 561（中價）')
+
+    def test_mis_last_and_legacy_rows_stay_usable(self):
+        """`mis_last`（MIS 當日成交價）與沒有 `px_source` 的舊資料都仍是真成交價。"""
+        p = _write([
+            {"ts": "2026-12-29T09:10:00", "date": "2026-12-29", "symbol": "2207",
+             "px": 564, "px_source": "mis_last"},
+            {"ts": "2026-12-29T13:25:00", "date": "2026-12-29", "symbol": "2207", "px": 570},
+        ])
+        data, bad = self.m.load_rows(p)
+        self.assertEqual(bad, 0)
+        self.assertEqual([px for _, px in data["2026-12-29"]["2207"]], [564.0, 570.0])
+
 
 class TestGaps(unittest.TestCase):
     def setUp(self):
