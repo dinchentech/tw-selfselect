@@ -5,7 +5,7 @@ summary: "實盤下單的致命模式：重複下單（成交查不到當成 0�
 tags: [實盤, 下單, 停泊, 事故, 對帳]
 contains: [lesson, procedure, open_question]
 created: "2026-11-04"
-updated: "2026-12-03"
+updated: "2026-12-23"
 related: [total-assets-reconciliation.md, deploy-pipeline.md, environment-scope.md]
 authoring_mode: ai_generated
 ---
@@ -58,6 +58,9 @@ authoring_mode: ai_generated
 2. 任何會送單的路徑都要有**上下界**的時間閘門（不是只有下限）。
 3. 任何「送單後才記帳」的路徑，**無論成敗**都要先落地冷卻時間戳，否則 60 秒迴圈會重送。
 4. 時間／盤別類錯誤（`000017`）**重試無用**：重登不會改變現在幾點。
+5. **成交股數的權威來源是券商委託明細的 `mat_qty_share`**（v1.1.67 起，撤單回報會帶成
+   `filled_qty`）：成交回報／庫存 `qty_sm` 查不到時要用它；欄位缺席回 `None`＝不知道，
+   **不得當 0**（0 成交是可以拿去重送的結論）。
 
 ## VM 對帳清單（發現重複下單時照這個順序查）
 
@@ -593,3 +596,62 @@ v1.1.60 的做法：`settle_unfilled_sell()` 先 `recheck_fill()`（預設 3 次
 
 ⚠️ 另一個限制（本次確認）：**委託明細收盤後查不到**——12/03 13:45 的快照 `order_results` 是空的，
 而盤中 10:2x 查得到 ⇒ 撤單只能在盤中做，「事後補救撤單」不可行。
+
+## 缺陷十一：成交股數只有兩個查詢來源，模擬環境兩個都回空 ⇒ 停泊釋出連兩天沒賣掉（2026-12-23，v1.1.67）
+
+**使用者問題**：「買賣了 0050 但查不到?」——查證結果是**沒賣成**，而且**連兩天**（12/22、12/23）。
+
+| 日期 | 動作 | 券商自己的資料（唯讀 SSH ＋委託明細） |
+|---|---|---|
+| 12/21 13:26 | 買 4,000 @93.25 | **有成交**：12/21 快照 `transactions: 0050 B 4000`、庫存 `qty_b=4000`（成本 373,531，含費 531） |
+| 12/22 13:26 | 賣 4,000 @90.40 | **0 成交**：12/22 快照空（`ok=true`、`errors={}`）⇒ 12/23 13:25 對帳 +4,000 修正 |
+| 12/23 13:26 | 賣 4,000 @87.05 | **0 成交**：`ord_no=Z0100`，`org_qty_share=4000`／**`mat_qty_share=0`**／`cel_qty_share=4000`／`celable=2` |
+
+### 根因
+
+1. `resolve_fill()` 只認兩個來源：成交回報 `get_transactions_by_date(今天)`、庫存 `qty_sm`。
+   模擬環境在 **13:25–13:30 這兩個一律回空**（12/21 的買進同樣是「成交未確認，先依送單股數記帳」，
+   隔天才由快照證實）⇒ 一律 `None`。
+2. `settle_unfilled_sell()` 的設計是「查不到成交量就**不重送**」（v1.1.57 的保守規則）⇒
+   程式 4.5 秒後撤單、撤完整張單、**不再送** ⇒ C 閘門（大盤 < MA200 釋出停泊）每天都只「送了又撤」。
+3. 而**判定成交股數的欄位 `mat_qty_share` 就在 `cancel_remaining()` 已經抓到的那一列委託明細裡**
+   （`grep mat_qty_share` 在整個程式碼 0 筆）⇒ 手上明明有答案卻沒讀。
+
+### 修法（v1.1.67）
+
+- `data/esun_provider.cancel_remaining()`：撤單成功時把 `mat_qty_share` 帶成回傳欄位 `filled_qty`
+  （先取撤單後的列、再退回撤單前那一列；**欄位缺席 → `None`＝不知道，不當 0**）。
+- `core/live_utils.settle_unfilled_sell()`：新增 `_cancel_reported_filled()`，在成交回報與庫存都查不到時
+  當第三個來源 ⇒ 拿到「確定 0 成交」才接上既有的「確認取消後用可成交價重送一次」
+  （`SELL_RESEND_SLIP_PCT` 0.3%、`SELL_RESEND_MAX` 1，皆為 0 則回到不重送）。
+- `selfselect_trader.park_release_all()`：券商回報 0 成交時**不動帳本、不記流水、不發 TG**、回 0.0
+  （上層寫 `last_park_ts` 冷卻 5 分鐘；C 閘門當天最多 3 次）。這條路 v1.1.67 才第一次可達。
+- 訊息改寫：`🧾 未成交餘量已取消（券商確認，撤 {X} 股）`、`⚠️ 已成交股數仍查不到 ⇒ 不重送，留待對帳（送單 {N} 股）`
+  —— 舊字串「**剩** 4000 股」指的是**撤掉 4,000 股**，讀起來像「還持有 4,000 股」，正是這次誤解的來源。
+
+### 為什麼「查不到」不會讓帳本亂掉（已驗證的安全網）
+
+- 停泊帳當下記成 0 股，但 `cash_available()` 會扣掉 `unverified_proceeds`
+  （`core.park_asset.unverified_sell_value()`，v1.1.52）⇒ 不會拿不存在的現金去下單。
+- 12/24 13:25 的 `_reconcile_park_pending()` 讀 12/23 快照（存在、`ok`）⇒ `matched=0` ⇒ +4,000 股、
+  成本 +373,000（`avg=93.25`，與原記帳一致，不含手續費 531）⇒ 帳本回到 4,000 股。
+- 錯的只有報告/TG：`🅿️ 停泊狀態已發送：無停泊部位`（當天）、儀表板的停泊欄。
+
+### 判讀口訣（下次看到同樣的字）
+
+`⚠️ <sym> 已成交股數仍查不到 ⇒ 不重送，留待對帳` ＝ **券商兩個查詢來源都回空**，不是「成交了查不到」。
+要 30 秒確認「到底成交沒」：在 container 內讀 `order_results()`，看那張 `ord_no` 的
+`mat_qty_share`（成交股數）／`cel_qty_share`（撤銷股數）／`celable`（1=還可取消、2=已終結）：
+
+```bash
+docker exec -i tw_selfselect_bot python - <<'PY'
+from data.esun_provider import EsunProvider
+p = EsunProvider(); p.login()
+for r in p.order_results():
+    if str(r.get("stock_no")) == "0050":
+        print({k: r.get(k) for k in ("ord_no", "buy_sell", "od_price", "org_qty_share",
+                                     "mat_qty_share", "cel_qty_share", "celable")})
+PY
+```
+
+（唯讀、不下單、不重啟；`ord_no` 只在**當天**查得到，隔天只能靠 `logs/broker_snapshot_<日期>.json`。）

@@ -41,6 +41,13 @@
    ＋分K快取 ＋ walk-forward。決策前先看 `logs/intraday_buckets.jsonl` 累積的實盤證據
    （`EXEC_MODEL=ladder` 的成交率與價差，這次只有回測近似）。詳見 `cairn/bar-timeframe.md`。
 
+0-b. （2026-12-23 新增）**v1.1.67 的 C 閘門驗收還沒做**：停泊釋出在模擬環境連兩天（12/22、12/23）
+   「送了又撤、0 成交」。修法＝用券商委託明細的 `mat_qty_share` 當第三個成交來源
+   （`cairn/live-order-safety.md` 缺陷十一）。部署後第一個「大盤 < MA200」的交易日要確認 log 出現
+   `🧾 … 成交股數取自委託明細` 與 `↻ … 已取消餘量 ⇒ 用 <價> 重送 1 次`，且隔天快照 `transactions`
+   真的有那筆 0050 賣出。若重送仍不成交（滑價 0.3% 不夠），下一個要決定的旋鈕是
+   `SELL_RESEND_SLIP_PCT`，或改成市價／漲跌停價送出。
+
 1. `cairn/` 的死連結要不要進 CI（這批 7 處引用曾長期無人察覺）？若要，需排除 `cairn/Cited.md` 與 `cairn/Reference/`——它們按規範在「第一次觸發」才建立，缺席是預期行為不是漏寫。
 2. `cache/inst_momentum` 的寫入者在 repo 外或加密程式內，是否要補一份產生器或至少一份口徑文件？
 3. 教學用的 `plans/ppt/` 腳本把 `cairn/` 當示範素材，教材與知識層的同步責任歸誰？
