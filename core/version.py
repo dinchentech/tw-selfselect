@@ -9,11 +9,11 @@
 
 ## 版本沿革
 
-> **線上部署狀態（2026-12-29 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.67**
-> （12/29 08:01:17 啟動 banner `v1.1.67｜build 2026-12-23 22:32:53｜89dabbec`，log 核對）。
-> **v1.1.68 待部署**：報價診斷三件修正＋現價快照加 `px_source`（「玉山有回應但沒有 `lastPrice`」
-> 不再叫「取價失敗」；備援價不算恢復 ⇒ 恢復時會印 `✅ 報價已恢復`；成形價那格不再被當成交價
-> 算進「盤中最好價」的統計），**取價行為零變動**。`deploy_source.sh` 一律由使用者手動執行。
+> **線上部署狀態（2026-12-30 更新）**：VM `tw_selfselect_bot` 跑 **v1.1.68**
+> （12/30 18:44:25 重啟 banner `v1.1.68｜build 2026-12-29 20:53:39｜bfbf0f3a`，與本機逐位一致；
+> 12/30 首日驗收三點全中，見 `cairn/LOG.md`）。
+> **v1.1.69 待部署**：報價備援插入**第二階＝玉山自己的 1 分K 最後一根收盤**（真成交價），
+> 之後才輪到 TWSE MIS（`z` → 成形價）。`deploy_source.sh` 一律由使用者手動執行。
 > ⚠️ `.env` **不隨部署同步**（`deploy_source.sh` 會保留 VM 上既有的 `.env`）⇒ A/C 閘門預設就開，
 > 不需要加任何設定；要關閉才需要在 VM 的 `.env` 加 `PARK_MARKET_FILTER=false` 並重啟容器。
 
@@ -25,6 +25,21 @@
   依使用者裁定「**非程式本身的變更不要動版號**」**撤回**，程式版本回到 `1.1.3`。
   教材／文件／`.env`／cache／報告 JSON 的變更一律不升版號；只有 `core/`、`scripts/`、`strategies/`、`data/`、`utils/`、
   `selfselect_trader.py` 這類執行期程式的修改才 +1。
+- `1.1.69`（2026-12-30）**報價備援第二階＝玉山自己的 1 分K 最後一根收盤（真成交價）**
+  （`data/esun_provider`）：`intraday.quote` 沒有 `lastPrice` 時，先用
+  `intraday.candles(timeframe=1)` 的**今日**最後一根收盤，拿不到才輪到 TWSE MIS。
+  為什麼：舊版一缺價就直接跳 MIS，而 MIS 先拿到的常是**成形價（最佳買賣價中價）**——
+  12/30 09:00 的 2207 是 563.50，而該檔當天真成交價開在 **569**（差 0.97%）；1 分K 收盤
+  則是同一個來源的真成交價，還省掉一次外部請求（MIS 是 cookie＋查詢兩個請求、吃 3 秒預算）。
+  log：`🩹 2207 玉山報價沒有 lastPrice ⇒ 改用玉山分鐘K收盤 570.00（09:23 那根，真成交價）`；
+  新 `px_source` 值 `esun_minute_close`（真成交價，分析端不排除）。
+  ⚠️ **實測的適用範圍（12/30 2207）**：1 分K 第一根 = **09:23**＝該檔當日第一筆成交的那一分鐘
+  ⇒ **今天還沒成交過的檔，這一階是空的**，照樣落到 MIS（"尚未成交" 那句現在有分鐘K 當證據）。
+  不變式：**永不退昨收**——只接受今天（台北時間）的 bar，開盤前 `candles` 可能回前一天的 bar。
+  旋鈕：`.env` 的 `ESUN_MINUTE_CLOSE_FALLBACK=0` 可關掉這一階。取價鏈（v1.1.69）＝
+  ①玉山 `quote.lastPrice` → ②玉山 1 分K 收盤 → ③MIS `z` → ④MIS 成形價 → ⑤不給（回 0）。
+  測試：`test/test_quote_mis_fallback.py` +4 支（第二階生效且不打 MIS、昨天的 bar 不用、
+  例外全吞、旋鈕可關）。
 - `1.1.68`（2026-12-29）**報價診斷三件修正＋現價快照標價格來源（取價行為零變動）**
   （`data/esun_provider`、`selfselect_trader.py`、`scripts/intraday_gap_analysis.py`）：
   ①「玉山**有回應**但沒有 `lastPrice`」改印 `🩹 2207 玉山回應無成交價（該檔尚未成交，回應沒有
@@ -727,7 +742,7 @@ import hashlib
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.68"
+APP_VERSION = "1.1.69"
 
 # ── 建置標記 ─────────────────────────────────────────────────────────────
 # ⚠️ 這裡**不是**「程式啟動時間」。原本 banner 用 `datetime.now()` 當 BUILD_DATE，

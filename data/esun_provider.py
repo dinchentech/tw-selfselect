@@ -85,6 +85,20 @@ MIS_QUOTE_FALLBACK = os.getenv("ESUN_MIS_QUOTE_FALLBACK", "1").strip().lower() n
 _MIS_QUOTE_TIMEOUT_SEC = 3          # 備援只值這麼多秒：本體已經卡掉 16 秒，13:25–13:30 窗口要塞多檔
                                     #   ⇒ 最壞每檔 16.4 + 2×3 秒（MIS 是 cookie＋查詢兩個請求）
 
+# ── 玉山自己的分鐘K收盤＝備援第二階（2026-12-30，v1.1.69）─────────────────
+# 為什麼：`intraday.quote` 沒有 `lastPrice` 時，舊版**直接**跳 TWSE MIS，而 MIS 先拿到的常常是
+#   **成形價（最佳買賣價中價）不是成交價**（12/30 09:00 的 2207 是 563.50，而當天真成交價開在 569，
+#   差 0.97%）。玉山的 `intraday.candles`（1 分K）最後一根收盤**就是真成交價**，而且是同一個來源、
+#   不必再打外部（TWSE MIS 是 cookie＋查詢兩個請求，還要吃 3 秒預算）。
+# ⚠️ 實測（12/30 2207）：`intraday.candles` 第一根 = **09:23**（＝該檔當日第一筆成交的那一分鐘），
+#   也就是說**還沒有任何成交的分鐘，這一階也是空的**（會繼續往下走 MIS）。
+#   ⇒ 這一階救的是「今天已經成交過、但玉山 quote 此刻沒有 `lastPrice`」；救不到「尚未成交」。
+# ⚠️ 只接受**今天**（台北時間）的 bar：開盤前 `candles` 可能回前一天的 bar，
+#   拿昨天收盤當今天的價比回 0 更糟（不變式：**永不退昨收**）。
+# 想關掉：`.env` 設 `ESUN_MINUTE_CLOSE_FALLBACK=0`（重啟容器生效）。
+MINUTE_CLOSE_FALLBACK = os.getenv("ESUN_MINUTE_CLOSE_FALLBACK", "1").strip().lower() not in (
+    "0", "false", "no", "off")
+
 
 def _tpe_ts() -> str:
     """台北時間 `HH:MM:SS`：報價診斷行的前綴。
@@ -120,8 +134,9 @@ def quote_missing_snapshot():
 #   把中價當成交價會高估價差（12/29 09:00 的 2207 `px=561` 就是中價）⇒ 快照要多記一個
 #   `px_source`，`scripts/intraday_gap_analysis.py` 再把非成交價那幾格排除。
 # 三者之中**只有 `mis_bid_ask_mid` 不是成交價**（`mid` 這個字在分析端也是判準）。
-_quote_src = {}                     # {symbol: 'esun_last' | 'mis_last' | 'mis_bid_ask_mid'}
-QUOTE_SRC_ESUN = "esun_last"        # 玉山 == 真成交價
+_quote_src = {}                     # {symbol: 'esun_last' | 'esun_minute_close' | 'mis_last' | 'mis_bid_ask_mid'}
+QUOTE_SRC_ESUN = "esun_last"        # 玉山 `intraday.quote` 的 lastPrice == 真成交價
+QUOTE_SRC_MINUTE_CLOSE = "esun_minute_close"    # 玉山 1 分K 最後一根收盤 == 真成交價（v1.1.69 的第二階）
 QUOTE_SRC_MIS_LAST = "mis_last"     # MIS 當日最後成交價（也是真成交價）
 QUOTE_SRC_MIS_MID = "mis_bid_ask_mid"   # 成形價＝最佳買賣價中價，**不是成交價**
 NON_TRADE_QUOTE_SOURCES = (QUOTE_SRC_MIS_MID,)     # 不可當成交價用（分析端排除）
@@ -478,6 +493,12 @@ class EsunProvider:
         改印 `🩹 2207 玉山回應無成交價（該檔尚未成交，回應沒有 lastPrice）⇒ …`，不再寫「玉山取價失敗」；
         備援價也不再清掉 `_quote_missing` ⇒ 之後玉山真的拿回成交價時會補印
         `✅ 2207 報價已恢復（567.00，缺價 165 秒）`。理由與實測見 `_mis_fallback_price` 的說明。
+
+        📌 2026-12-30（v1.1.69）：`lastPrice` 為 0 時**先試玉山自己的 1 分K 最後一根收盤**
+        （`_minute_close_price()`，真成交價）再走 MIS ⇒ 少一次外部請求、也少用成形價（中價）。
+        log：`🩹 2207 玉山報價沒有 lastPrice ⇒ 改用玉山分鐘K收盤 570.00（09:23 那根，真成交價）`。
+        ⚠️ 今天還沒成交過的檔，1 分K 沒有今天的 bar ⇒ 這一階是空的，照樣落到 MIS（`尚未成交` 那句
+        現在有分鐘K 當證據）。**永不退昨收**：昨天的 bar 一律不用。
         """
         if not self._ensure_available():
             return 0.0
@@ -494,6 +515,15 @@ class EsunProvider:
                 # v1.1.68：這條是「玉山**有回應**、只是沒有成交價」⇒ 訊息不再寫成「取價失敗」
                 #   （12/29 2207 那三行 🩹 就是它，讀起來像玉山／網路壞了，
                 #    事實是該檔當日第一筆成交在 09:02:45、三次取價全在它之前）
+                # v1.1.69：先試**備援第二階**＝玉山自己的 1 分K 最後一根收盤（真成交價）。
+                #   拿到就不必去 TWSE MIS 吃成形價／花 3 秒預算；拿不到（代表今天還沒成交過）
+                #   才往下走 MIS ⇒ 這時「該檔尚未成交」這句話有分鐘K 當證據，不只是推測。
+                _mc, _mc_hm = self._minute_close_price(symbol)
+                if _mc > 0:
+                    _quote_src[str(symbol)] = QUOTE_SRC_MINUTE_CLOSE
+                    print(f"[{_tpe_ts()}] 🩹 {symbol} 玉山報價沒有 lastPrice ⇒ 改用玉山分鐘K收盤 {_mc:.2f}"
+                          f"（{_mc_hm} 那根，真成交價）")
+                    return _mc
                 return self._mis_fallback_price(symbol, "回應沒有 lastPrice", no_trade=True)
             except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
                 if _attempt < NET_QUOTE_RETRIES:
@@ -517,8 +547,47 @@ class EsunProvider:
                 return self._mis_fallback_price(symbol, "其他錯誤")
         return 0.0
 
+    def _minute_close_price(self, symbol):
+        """備援第二階：玉山自己的當日 1 分K **最後一根收盤**（真成交價）。回 `(px, 'HH:MM')`，拿不到回 `(0.0, '')`。
+
+        為什麼是「收盤」：1 分K 只在該分鐘**有成交**時才有那一根（12/30 2207 的第一根 = 09:23，
+        正好是第一筆成交那分鐘），所以它的收盤就是真成交價——優先用它，而不是 TWSE MIS 的
+        成形價（最佳買賣價中價；12/30 09:00 那個中價 563.50 與當天真正的開盤成交價 569 差 0.97%）。
+
+        ⚠️ **只接受今天（台北時間）的 bar**：開盤前 `candles` 可能回前一天的 bar ⇒ 拿昨天收盤當
+           今天的價比回 0 更糟（不變式：永不退昨收）。
+        ⚠️ 任何例外／欄位缺漏都吞掉回 `(0.0, '')`（報價路徑不可因備援而炸），呼叫端會繼續走 MIS。
+        """
+        if not MINUTE_CLOSE_FALLBACK:
+            return 0.0, ""
+        try:
+            resp = self._marketdata.rest_client.stock.intraday.candles(symbol=symbol, timeframe="1")
+            data = (resp or {}).get("data") or []
+        except Exception:
+            return 0.0, ""
+        today = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+        for d in reversed(data):
+            if not isinstance(d, dict):
+                continue
+            ds = str(d.get("date") or "")
+            if ds[:10] != today:
+                continue                      # 不是今天的 bar ⇒ 不用（永不退昨收）
+            try:
+                px = float(d.get("close") or 0)
+            except (TypeError, ValueError):
+                continue
+            if px > 0:
+                hm = ds[11:16] if len(ds) >= 16 else ""
+                return px, hm
+        return 0.0, ""
+
     def _mis_fallback_price(self, symbol, reason: str, no_trade: bool = False) -> float:
-        """玉山取價失敗後的備援：TWSE MIS 的**今天**的價（拿不到就回 `0.0`，與 v1.1.41 相同）。
+        """玉山取價失敗後的**第二／第三階**備援：TWSE MIS 的**今天**的價（拿不到就回 `0.0`）。
+
+        完整取價鏈（v1.1.69）：①玉山 `intraday.quote.lastPrice`（真成交價）
+        → ②玉山 1 分K 最後一根收盤（`_minute_close_price()`，真成交價；只在玉山「有回應但沒有
+        `lastPrice`」時試）→ ③MIS `z` 當日最後成交價（真成交價）→ ④MIS 成形價（中價，**不是成交價**）
+        → ⑤不給（回 `0.0`）。**永不退昨收**貫穿全鏈。
 
         取價順序（在 `core.inst_data._parse_mis_quotes` 內）：當日最後成交價 `z`
         → **最佳買賣價中價（成形價）** → 不給。**永不退昨收**——昨收當今天價格會讓停泊／

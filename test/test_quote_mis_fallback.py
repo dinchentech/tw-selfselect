@@ -53,7 +53,35 @@ class _QuoteStub:
         return eff
 
 
-def _make_provider(side_effects, cls=None):
+class _CandleStub:
+    """玉山 1 分K 樁：回 `{'data': bars}`；`bars` 給 Exception 就拋。"""
+
+    def __init__(self, bars):
+        self.bars = bars
+        self.calls = 0
+
+    def __call__(self, symbol=None, timeframe=None, **kw):
+        self.calls += 1
+        if isinstance(self.bars, Exception):
+            raise self.bars
+        return {'data': self.bars}
+
+
+def _today_bar(hhmm):
+    """今天的 bar 時間字串（台北）——玉山 1 分K 的 `date` 形狀。"""
+    from datetime import datetime, timedelta, timezone
+    d = datetime.now(timezone(timedelta(hours=8)))
+    return f"{d.strftime('%Y-%m-%d')}T{hhmm}:00.000+08:00"
+
+
+def _yesterday_bar(hhmm):
+    from datetime import datetime, timedelta, timezone
+    d = datetime.now(timezone(timedelta(hours=8))) - timedelta(days=1)
+    return f"{d.strftime('%Y-%m-%d')}T{hhmm}:00.000+08:00"
+
+
+def _make_provider(side_effects, cls=None, candles=None):
+    """candles：1 分K 樁的內容（list＝今天的 bar、Exception＝拋）；None＝沒有這個端點。"""
     cls = cls or EsunProvider
     if cls is None:
         raise unittest.SkipTest("需要玉山 SDK（esun_marketdata / esun_trade）")
@@ -63,9 +91,12 @@ def _make_provider(side_effects, cls=None):
     p._session_date = cls._today()
     p.login = lambda: True
     stub = _QuoteStub(side_effects)
+    intraday = {'quote': stub}
+    if candles is not None:
+        intraday['candles'] = _CandleStub(candles)
     p._marketdata = types.SimpleNamespace(
         rest_client=types.SimpleNamespace(
-            stock=types.SimpleNamespace(intraday=types.SimpleNamespace(quote=stub))))
+            stock=types.SimpleNamespace(intraday=types.SimpleNamespace(**intraday))))
     return p, stub
 
 
@@ -180,6 +211,66 @@ class MisFallbackTest(unittest.TestCase):
         self.assertTrue(p._ensure_available())
         self.assertEqual(P._quote_missing, {}, '跨日要清掉缺價名單')
 
+    def test_minute_close_is_the_second_tier(self):
+        """v1.1.69：`lastPrice` 為 0 時**先**用玉山自己的 1 分K 收盤（真成交價），不打 MIS。
+
+        12/30 實測：2207 的 1 分K 第一根 = 09:23（＝第一筆成交那分鐘），最後一根收盤 570
+        就是真成交價；同一天 09:00 的 MIS 成形價是 563.50（與真開盤價 569 差 0.97%）。
+        """
+        mis = self._mis({'2207': {'price': 561.0, 'source': 'bid_ask_mid'}})
+        p, _ = _make_provider([{'lastPrice': 0}], candles=[{'date': _today_bar('09:23'),
+                                                            'open': 569, 'high': 570,
+                                                            'low': 569, 'close': 570,
+                                                            'volume': 3}])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            px = p.get_current_price('2207')
+        self.assertEqual(px, 570.0, '第二階＝玉山分鐘K收盤（真成交價）')
+        out = buf.getvalue()
+        self.assertIn('🩹 2207 玉山報價沒有 lastPrice ⇒ 改用玉山分鐘K收盤 570.00（09:23 那根，真成交價）', out)
+        self.assertNotIn('成形價', out, '拿到真成交價就不該再提中價')
+        self.assertEqual(P.quote_source('2207'), P.QUOTE_SRC_MINUTE_CLOSE)
+        self.assertNotIn(P.QUOTE_SRC_MINUTE_CLOSE, P.NON_TRADE_QUOTE_SOURCES,
+                         '分鐘K收盤是真成交價，分析端不可排除')
+        mis.assert_not_called()
+        self.assertIn('2207', P._quote_missing, '仍是備援 ⇒ 仍算缺價（等玉山 quote 回價才印 ✅）')
+
+    def test_minute_close_ignores_yesterdays_bar(self):
+        """**永不退昨收**：開盤前 `candles` 可能回前一天的 bar ⇒ 一律不用，往下走 MIS。"""
+        mis = self._mis({'2207': {'price': 561.0, 'source': 'bid_ask_mid'}})
+        p, _ = _make_provider([{'lastPrice': 0}],
+                              candles=[{'date': _yesterday_bar('13:30'), 'close': 571.0}])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            px = p.get_current_price('2207')
+        self.assertEqual(px, 561.0, '昨天的收盤不可當今天的價 ⇒ 用 MIS')
+        self.assertNotIn('分鐘K收盤 571', buf.getvalue())
+        self.assertEqual(P.quote_source('2207'), P.QUOTE_SRC_MIS_MID)
+        mis.assert_called_once()
+
+    def test_minute_close_exception_is_swallowed(self):
+        """1 分K 這一階炸掉不可影響報價（照樣落到 MIS）。"""
+        mis = self._mis({'2207': {'price': 570.0, 'source': 'last'}})
+        p, _ = _make_provider([{'lastPrice': 0}], candles=RuntimeError('boom'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(p.get_current_price('2207'), 570.0)
+        mis.assert_called_once()
+
+    def test_minute_close_tier_can_be_disabled(self):
+        """`.env` 的 `ESUN_MINUTE_CLOSE_FALLBACK=0` 可關掉第二階（回到 v1.1.68 的鏈）。"""
+        self._mis({'2207': {'price': 561.0, 'source': 'bid_ask_mid'}})
+        try:
+            with patch.dict(os.environ, {'ESUN_MINUTE_CLOSE_FALLBACK': '0'}):
+                mod = importlib.reload(P)
+                self.assertFalse(mod.MINUTE_CLOSE_FALLBACK)
+                p, _ = _make_provider([{'lastPrice': 0}], cls=mod.EsunProvider,
+                                      candles=[{'date': _today_bar('09:23'), 'close': 570.0}])
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(p.get_current_price('2207'), 561.0, '關掉後不可用分鐘K')
+        finally:
+            importlib.reload(P)
+        self.assertTrue(P.MINUTE_CLOSE_FALLBACK, '還原後預設應為開啟')
+
     def test_quote_source_tells_mid_from_trade_price(self):
         """v1.1.68：`get_current_price` 只回一個 float，但**成形價不是成交價**。
 
@@ -244,6 +335,8 @@ class MisFallbackKnobTest(unittest.TestCase):
         from pathlib import Path
         src = (Path(__file__).resolve().parent.parent / '.env.example.txt').read_text(encoding='utf-8')
         self.assertIn('ESUN_MIS_QUOTE_FALLBACK', src, '.env.example.txt 必須說明這個旋鈕')
+        self.assertIn('ESUN_MINUTE_CLOSE_FALLBACK', src,
+                      'v1.1.69 的分鐘K第二階旋鈕也要寫進 .env.example.txt')
 
 
 class MisParserTest(unittest.TestCase):
